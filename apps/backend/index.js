@@ -561,7 +561,8 @@ const applyPullOutcome = async ({
         if (sub.plans.merchant_id) {
             // Fiat plans report the settled amount in raw USDC units
             // converted at the current cached rate (#96)
-            let settledAmount = sub.plans.usdc_amount;
+            // What this customer agreed to pay (#500); the plan price may have changed since
+            let settledAmount = sub.agreed_usdc_amount ?? sub.plans.usdc_amount;
             if (isFiatCurrency(sub.plans?.currency)) {
                 try {
                     const quote = await quoteUsdcAmount({
@@ -1724,7 +1725,10 @@ registerBillingResolutionRoutes(app, getSupabase, authenticateMerchant, loadPull
 registerPayoutSplitRoutes(app, getSupabase, authenticateMerchant, {
     resolveDispatcher: () => getPayoutSplitDispatcher(),
 });
-registerPriceIndexationRoutes(app, getSupabase, authenticateMerchant);
+registerPriceIndexationRoutes(app, getSupabase, authenticateMerchant, {
+    getSorobanServer,
+    getFetchImpl: () => app.locals.fetchImpl || globalThis.fetch,
+});
 registerSnapshotRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
 registerHealthMetrics(app, { getSupabase, getSorobanServer, rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org' });
 registerStorageHealthRoutes(app);

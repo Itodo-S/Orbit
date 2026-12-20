@@ -182,6 +182,11 @@ const registerSubscriptionRoutes = (app, {
                 next_billing_date: nextBillingDate,
                 metadata: metadata || {},
             };
+            // The price this customer signs in the vault; a later plan price change
+            // reaches them only once they approve it on-chain (#500)
+            if (!isFiatCurrency(planRow?.currency) && Number(planRow?.usdc_amount) > 0) {
+                insertPayload.agreed_usdc_amount = planRow.usdc_amount;
+            }
 
             // Fiat plans: quote the fiat->USDC rate now. The pull flow later
             // rejects settlements whose live rate moves more than 2% from it.
@@ -334,7 +339,7 @@ const registerSubscriptionRoutes = (app, {
             }
 
             const merchantId = sub.plans?.merchant_id;
-            const refundAmount = amount ?? sub.plans?.usdc_amount;
+            const refundAmount = amount ?? sub.agreed_usdc_amount ?? sub.plans?.usdc_amount;
 
             await writeAuditLog(supabase, {
                 merchantId,
@@ -422,7 +427,7 @@ const registerSubscriptionRoutes = (app, {
                             type: 'settled_pull',
                             title: 'Recurring USDC Pull Settled',
                             description: 'Contract executed pull_funds with 1.2s Soroban consensus finality',
-                            amount: sub.plans?.usdc_amount,
+                            amount: sub.agreed_usdc_amount ?? sub.plans?.usdc_amount,
                             timestamp: log.created_at,
                             status: 'success',
                             txHash: log.changes_after?.txHash,

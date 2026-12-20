@@ -39,7 +39,7 @@ const DEFAULTS = {
 };
 
 const SUBSCRIPTION_COLUMNS = `
-    id, status, next_billing_date, customer_wallet_address, created_at,
+    id, status, next_billing_date, customer_wallet_address, created_at, agreed_usdc_amount,
     plans!inner ( interval_seconds, merchants!inner ( wallet_address ) )
 `;
 
@@ -181,6 +181,9 @@ const fetchVault = async (server, { contractId, networkPassphrase }, user, merch
         vault: {
             intervalSeconds: Number(vault.interval_seconds),
             lastPullTimestamp: Number(vault.last_pull_timestamp),
+            // Raw token units the vault charges per interval (#500)
+            amountPerInterval: vault.amount_per_interval === undefined ? null : String(vault.amount_per_interval),
+            token: vault.token ? String(vault.token) : null,
         },
     };
 };
@@ -204,6 +207,7 @@ const createReconciler = ({
         subscriptions_checked: 0,
         cancelled: 0,
         billing_dates_updated: 0,
+        agreed_amounts_updated: 0,
         skipped_locked: 0,
         discrepancies: 0,
         open_vaults_after_cancel: 0,
@@ -258,6 +262,20 @@ const createReconciler = ({
             ...extra,
         });
         if (await lockedUpdate(metrics, sub, { next_billing_date: expected })) metrics.billing_dates_updated += 1;
+    };
+
+    // #500: reports and MRR use agreed_usdc_amount, so keep it equal to what the vault
+    // charges. Rows without one (fiat plans, pending promotions) are left alone.
+    const alignAgreedAmount = async (metrics, sub, vaultAmount) => {
+        if (sub.status === 'cancelling' || vaultAmount === null || vaultAmount === undefined) return;
+        if (sub.agreed_usdc_amount === null || sub.agreed_usdc_amount === undefined) return;
+        if (BigInt(String(sub.agreed_usdc_amount).split('.')[0]) === BigInt(vaultAmount)) return;
+        discrepancy(metrics, 'agreed_amount_drift', {
+            subscription_id: sub.id,
+            stored_agreed_usdc_amount: String(sub.agreed_usdc_amount),
+            vault_amount_per_interval: vaultAmount,
+        });
+        if (await lockedUpdate(metrics, sub, { agreed_usdc_amount: vaultAmount })) metrics.agreed_amounts_updated += 1;
     };
 
     // Fetches new events from the stored cursor, falling back to a lookback window when the
@@ -390,8 +408,11 @@ const createReconciler = ({
                     await cancelSubscription(metrics, sub, 'ledger_state');
                 } else if (result.state === 'archived') {
                     discrepancy(metrics, 'vault_archived', { subscription_id: sub.id });
-                } else if (result.vault.lastPullTimestamp !== 0) {
-                    await alignBillingDate(metrics, sub, result.vault.lastPullTimestamp, result.vault.intervalSeconds, 'ledger_state');
+                } else {
+                    if (result.vault.lastPullTimestamp !== 0) {
+                        await alignBillingDate(metrics, sub, result.vault.lastPullTimestamp, result.vault.intervalSeconds, 'ledger_state');
+                    }
+                    await alignAgreedAmount(metrics, sub, result.vault.amountPerInterval);
                 }
             } catch (err) {
                 // Never cancel on a failed lookup: an RPC outage must not look like a cancellation

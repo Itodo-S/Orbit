@@ -444,12 +444,40 @@ describe('Subscription reconciliation worker', () => {
         subscriptions_checked: 0,
         cancelled: 1,
         billing_dates_updated: 0,
+        agreed_amounts_updated: 0,
         skipped_locked: 0,
         discrepancies: 1,
         open_vaults_after_cancel: 0,
         errors: 0,
         duration_ms: 0,
       });
+    });
+  });
+
+  describe('agreed price (#500)', () => {
+    it('aligns agreed_usdc_amount with the amount the vault charges', async () => {
+      // The plan price was raised without consent: the vault still charges 290000000
+      const store = createMemoryStore([{ id: 'sub-a', customer_wallet_address: USER_A, next_billing_date: OLD, agreed_usdc_amount: '350000000' }]);
+      const server = createMockServer({ vaults: { [USER_A]: vaultScVal({ lastPull: 0 }) } });
+
+      const metrics = await build({ store, server }).runOnce();
+
+      expect(store.rows[0].agreed_usdc_amount).toBe('290000000');
+      expect(metrics.agreed_amounts_updated).toBe(1);
+      expect(discrepancies(logger)).toContainEqual(expect.objectContaining({ type: 'agreed_amount_drift', subscription_id: 'sub-a' }));
+    });
+
+    it('leaves a matching or missing agreed amount alone', async () => {
+      const store = createMemoryStore([
+        { id: 'sub-a', customer_wallet_address: USER_A, next_billing_date: OLD, agreed_usdc_amount: 290000000 },
+        { id: 'sub-b', customer_wallet_address: USER_B, next_billing_date: OLD },
+      ]);
+      const server = createMockServer({ vaults: { [USER_A]: vaultScVal({ lastPull: 0 }), [USER_B]: vaultScVal({ lastPull: 0 }) } });
+
+      const metrics = await build({ store, server }).runOnce();
+
+      expect(metrics.agreed_amounts_updated).toBe(0);
+      expect(store.updateSubscription).not.toHaveBeenCalled();
     });
   });
 

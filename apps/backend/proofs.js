@@ -151,7 +151,7 @@ async function computeActiveSubscriberCommitment({
     if (!activeSubscribers && supabase) {
         const { data, error } = await supabase
             .from('subscriptions')
-            .select('id, merchant_id, customer_wallet_address, status, plan_id, plans(id, name, usdc_amount)')
+            .select('id, merchant_id, customer_wallet_address, status, plan_id, agreed_usdc_amount, plans(id, name, usdc_amount)')
             .eq('merchant_id', merchantId)
             .eq('status', 'active');
 
@@ -179,7 +179,7 @@ async function computeActiveSubscriberCommitment({
 
     // Calculate aggregate MRR in atomic units / cents without storing granular breakdown
     const aggregateMrr = activeSubscribers.reduce((sum, sub) => {
-        const amount = Number(sub.plans?.usdc_amount || sub.amount || 0);
+        const amount = Number(sub.agreed_usdc_amount || sub.plans?.usdc_amount || sub.amount || 0);
         return sum + amount;
     }, 0);
 
