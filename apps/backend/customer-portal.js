@@ -94,6 +94,18 @@ function explorerUrl(txHash, network) {
 
 function registerCustomerPortalRoutes(app, getSupabase, getSorobanServer) {
     const network = () => process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+    const rpcUrl = () => process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org';
+    const vaultIsOpen = async (wallet, merchant) => {
+        const { fetchVault } = require('./reconciliation');
+        const result = await fetchVault(getSorobanServer(rpcUrl()),
+            { contractId: process.env.ORBIT_CONTRACT_ID, networkPassphrase: network() }, wallet, merchant);
+        return result.state !== 'missing';
+    };
+    // Merchant wallets whose vault an open subscription of this customer still uses (#481)
+    const merchantsStillBilling = (subscriptions) => new Set(subscriptions
+        .filter((sub) => sub.status !== 'cancelled' && sub.status !== 'cancelling')
+        .map((sub) => sub.plans?.merchants?.wallet_address)
+        .filter(Boolean));
     const failed = (res, error) => {
         console.error('Customer portal:', error.message);
         return res.status(error.status || 500).json({ error: error.status === 503 ? error.message : 'Customer portal request failed' });
@@ -191,6 +203,42 @@ function registerCustomerPortalRoutes(app, getSupabase, getSorobanServer) {
         } catch (error) { return failed(res, error); }
     });
 
+    // #501: a subscription that was cancelled only in the database left its vault open, and
+    // the merchant could still pull from it. List those vaults so the customer can close them.
+    app.get('/customer-portal/open-vaults', requireCustomer, async (req, res) => {
+        try {
+            if (!StrKey.isValidContract(process.env.ORBIT_CONTRACT_ID || '')) {
+                return res.status(503).json({ error: 'Vault lookups are not configured' });
+            }
+            const { data, error } = await getSupabase().from('subscriptions')
+                .select('id,plan_id,status,created_at,cancelled_at,plans(name,merchants(name,wallet_address))')
+                .eq('customer_wallet_address', req.customerWallet);
+            if (error) throw error;
+            const rows = data || [];
+            const billing = merchantsStillBilling(rows);
+            const candidates = new Map();
+            for (const sub of rows) {
+                const merchant = sub.plans?.merchants?.wallet_address;
+                if (sub.status !== 'cancelled' || !merchant || billing.has(merchant)) continue;
+                const newest = candidates.get(merchant);
+                if (!newest || Date.parse(sub.created_at) > Date.parse(newest.created_at)) candidates.set(merchant, sub);
+            }
+            const openVaults = [];
+            for (const [merchant, sub] of candidates) {
+                if (!(await vaultIsOpen(req.customerWallet, merchant))) continue;
+                openVaults.push({
+                    subscription_id: sub.id,
+                    plan_name: sub.plans?.name || null,
+                    merchant_name: sub.plans?.merchants?.name || null,
+                    merchant_wallet_address: merchant,
+                    cancelled_at: sub.cancelled_at || null,
+                });
+            }
+            res.setHeader('Cache-Control', 'private, no-store');
+            return res.json({ open_vaults: openVaults });
+        } catch (error) { return failed(res, error); }
+    });
+
     // SQL view joins the audited, CONFIRMED pull to the customer-owned subscription
     // BEFORE applying pagination; it never reads other wallets' receipts.
     app.get('/customer-portal/receipts', requireCustomer, async (req, res) => {
@@ -274,11 +322,25 @@ function registerCustomerPortalRoutes(app, getSupabase, getSorobanServer) {
                 .eq('id', id).eq('customer_wallet_address', req.customerWallet).maybeSingle();
             if (error) throw error;
             if (!sub) return res.status(404).json({ error: 'Subscription not found' });
-            if (sub.status !== 'active') return res.status(409).json({ error: 'Subscription is not active' });
+            const closingLeftoverVault = sub.status === 'cancelled' || sub.status === 'cancelling';
+            if (sub.status !== 'active' && !closingLeftoverVault) return res.status(409).json({ error: 'Subscription is not active' });
             const merchant = sub.plans?.merchants?.wallet_address;
             const contractId = process.env.ORBIT_CONTRACT_ID;
             if (!StrKey.isValidEd25519PublicKey(merchant || '') || !StrKey.isValidContract(contractId || '')) {
                 return res.status(503).json({ error: 'Cancellation network is not configured' });
+            }
+            // #501: the subscription ended but its vault may still be open
+            if (closingLeftoverVault) {
+                const { data: own, error: ownError } = await getSupabase().from('subscriptions')
+                    .select('id,status,plans(merchants(wallet_address))')
+                    .eq('customer_wallet_address', req.customerWallet);
+                if (ownError) throw ownError;
+                if (merchantsStillBilling(own || []).has(merchant)) {
+                    return res.status(409).json({ error: 'This vault still pays for another subscription with this merchant. Cancel that subscription instead.' });
+                }
+                if (!(await vaultIsOpen(req.customerWallet, merchant))) {
+                    return res.status(409).json({ error: 'The vault of this subscription is already closed' });
+                }
             }
             const soroban = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
             const account = await soroban.getAccount(req.customerWallet);

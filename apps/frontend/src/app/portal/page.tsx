@@ -19,11 +19,14 @@ type Sub = {
     merchants?: { name?: string; wallet_address?: string };
   };
 };
+// #501: a cancelled subscription whose vault is still open on-chain
+type OpenVault = { subscription_id:string;plan_name?:string|null;merchant_name?:string|null;merchant_wallet_address:string };
 type Receipt = { id:string;plan_name?:string;merchant_name?:string;created_at:string;tx_hash:string;transaction_url?:string };
 
 export default function PortalPage() {
   const [provider,setProvider]=useState<WalletProvider>("freighter"), [wallet,setWallet]=useState(""), [token,setToken]=useState("");
   const [subs,setSubs]=useState<Sub[]>([]), [receipts,setReceipts]=useState<Receipt[]>([]), [tab,setTab]=useState<"subs"|"history">("subs");
+  const [openVaults,setOpenVaults]=useState<OpenVault[]>([]);
   const [busy,setBusy]=useState(""), [error,setError]=useState(""), [editing,setEditing]=useState<Sub|null>(null), [amount,setAmount]=useState("");
 
   async function refresh(t=token) {
@@ -31,6 +34,9 @@ export default function PortalPage() {
     const [a,b]=await Promise.all([fetch(ORBIT_API_URL+"/customer-portal/subscriptions",{headers:h}),fetch(ORBIT_API_URL+"/customer-portal/receipts",{headers:h})]);
     if(!a.ok||!b.ok) throw new Error("Could not load portal data");
     setSubs((await a.json()).subscriptions||[]); setReceipts((await b.json()).receipts||[]);
+    // Optional: an unconfigured or unavailable vault lookup must not block the portal
+    const v=await fetch(ORBIT_API_URL+"/customer-portal/open-vaults",{headers:h}).catch(()=>null);
+    setOpenVaults(v?.ok?((await v.json()).open_vaults||[]):[]);
   }
   async function connect() {
     setBusy("connect"); setError("");
@@ -56,6 +62,7 @@ export default function PortalPage() {
     throw new Error("Submitted, but confirmation is still pending");
   }
   async function cancel(s:Sub){setBusy(s.id);setError("");try{await prepared("/customer-portal/cancel",{subscription_id:s.id});setSubs(x=>x.filter(y=>y.id!==s.id))}catch(e){setError(e instanceof Error?e.message:"Cancellation failed")}finally{setBusy("")}}
+  async function closeVault(v:OpenVault){setBusy(v.subscription_id);setError("");try{await prepared("/customer-portal/cancel",{subscription_id:v.subscription_id});setOpenVaults(x=>x.filter(y=>y.subscription_id!==v.subscription_id))}catch(e){setError(e instanceof Error?e.message:"Closing the vault failed")}finally{setBusy("")}}
   async function modify(){if(!editing)return;setBusy("modify");setError("");try{await prepared("/customer-portal/modify",{subscription_id:editing.id,amount_usdc:amount});setEditing(null);setAmount("");await refresh()}catch(e){setError(e instanceof Error?e.message:"Update failed")}finally{setBusy("")}}
   async function retryPayment(s:Sub){setBusy(s.id);setError("");try{await prepared("/customer-portal/retry",{subscription_id:s.id});await refresh()}catch(e){setError(e instanceof Error?e.message:"Payment retry failed")}finally{setBusy("")}}
 
@@ -85,6 +92,7 @@ export default function PortalPage() {
         ))}
       </div>
     )}
+    {token&&openVaults.length>0&&<section role="status" className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-5"><div><h2 className="font-semibold">Vaults still open after a cancellation</h2><p className="text-sm text-neutral-700">These subscriptions ended, but the merchant can still pull from their vault. Close the vault to remove that permission.</p></div>{openVaults.map(v=><div key={v.subscription_id} className="flex items-center justify-between gap-3 rounded-lg border bg-white p-3"><div className="text-sm"><p className="font-medium">{v.plan_name||"Subscription"}</p><p className="text-neutral-500">{v.merchant_name||v.merchant_wallet_address.slice(0,8)+"…"}</p></div><button disabled={busy===v.subscription_id} onClick={()=>closeVault(v)} className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700">{busy===v.subscription_id?"Confirming…":"Close vault"}</button></div>)}</section>}
     {token&&<><nav className="flex gap-2"><button onClick={()=>setTab("subs")} className={"rounded-lg px-4 py-2 text-sm "+(tab==="subs"?"bg-black text-white":"border bg-white")}>Active subscriptions</button><button onClick={()=>setTab("history")} className={"rounded-lg px-4 py-2 text-sm "+(tab==="history"?"bg-black text-white":"border bg-white")}>Billing history</button></nav>
     {tab==="subs"?<section className="grid gap-4 md:grid-cols-2">{subs.map(s=><article key={s.id} className="rounded-xl border bg-white p-5"><p className="text-xs text-neutral-500">{s.plans?.merchants?.name||"Merchant"}</p><h2 className="text-lg font-semibold">{s.plans?.name||"Subscription"}</h2><div className="mt-4 grid grid-cols-2 gap-3 text-sm"><div><span className="text-neutral-500">Recurring cap</span><p>{String(s.plans?.usdc_amount??"—")} raw USDC</p></div><div><span className="text-neutral-500">Next pull</span><p>{new Date(s.next_billing_date).toLocaleDateString()}</p></div></div><div className="mt-5 flex gap-2"><button onClick={()=>{setEditing(s);setAmount("")}} className="rounded-lg border px-3 py-2 text-sm">Modify allowance</button><button disabled={busy===s.id} onClick={()=>cancel(s)} className="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700">{busy===s.id?"Confirming…":"Cancel subscription"}</button></div></article>)}{!subs.length&&<div className="rounded-xl border bg-white p-8 text-sm text-neutral-500">No active subscriptions.</div>}</section>:
     <section className="overflow-hidden rounded-xl border bg-white"><table className="w-full text-left text-sm"><thead className="bg-neutral-50"><tr><th className="p-4">Merchant</th><th className="p-4">Plan</th><th className="p-4">Date</th><th className="p-4">Transaction</th></tr></thead><tbody>{receipts.map(r=><tr key={r.id} className="border-t"><td className="p-4">{r.merchant_name||"Merchant"}</td><td className="p-4">{r.plan_name||"Subscription"}</td><td className="p-4">{new Date(r.created_at).toLocaleDateString()}</td><td className="p-4">{r.transaction_url?<a className="underline" href={r.transaction_url} target="_blank" rel="noreferrer">{r.tx_hash.slice(0,10)}…</a>:r.tx_hash.slice(0,10)+"…"}</td></tr>)}</tbody></table></section>}</>}

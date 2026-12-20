@@ -124,6 +124,7 @@ const {
 } = require('./routes/shared');
 const { registerPlanRoutes } = require('./routes/plans');
 const { registerSubscriptionRoutes } = require('./routes/subscriptions');
+const { createMerchantCancellation, registerMerchantCancellationRoutes } = require('./merchant-cancellation');
 const { registerRateRoutes } = require('./routes/rates');
 const { registerRelayRoutes } = require('./routes/relay');
 
@@ -450,6 +451,20 @@ registerSubscriptionRoutes(app, {
     // Registered further down; only needed once a request arrives
     getCredentialService: () => credentialService,
 });
+// Merchant cancellation closes the customer's vault with merchant_cancel_vault (#501)
+registerMerchantCancellationRoutes(app, {
+    getSupabase,
+    authenticateMerchant,
+    cancellation: createMerchantCancellation({
+        getSorobanServer,
+        waitForTransaction,
+        getCredentialService: () => credentialService,
+        getFetchImpl: () => app.locals.fetchImpl,
+        getEventBus: () => app.locals.paymentEventBus,
+        pollTimeoutMs: () => app.locals.txPollTimeoutMs ?? TX_POLL_TIMEOUT_MS,
+        pollIntervalMs: () => app.locals.txPollIntervalMs ?? TX_POLL_INTERVAL_MS,
+    }),
+});
 
 // ==========================================
 // ROUTE: GET /rates (Exchange rate oracle)
@@ -479,6 +494,10 @@ const loadPullContext = async (supabase, subscriptionId, merchant) => {
     if (isNoRowsError(subError) || !sub) return { status: 404, error: "Subscription not found" };
     if (subError) throw subError;
     if (sub.plans?.merchant_id !== merchant.id) return { status: 404, error: "Subscription not found" };
+    // A cancelled subscription, or one whose vault is being closed, is never charged (#501)
+    if (sub.status === 'cancelled' || sub.status === 'cancelling') {
+        return { status: 409, error: `Subscription is ${sub.status}; it can no longer be charged` };
+    }
     // A coupon quote must not silently charge the fixed-price legacy Soroban vault.
     if (sub.coupon_id && !sub.promotion_onchain_verified) {
         return { status: 409, error: "Promotional vault terms are not verified on-chain; billing is blocked" };

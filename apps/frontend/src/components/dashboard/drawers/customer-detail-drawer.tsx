@@ -22,10 +22,10 @@ import {
 import { SubscriberRecord, PaymentTimelineEvent } from "../dashboard-types";
 import {
   fetchSubscriptionTimeline,
-  cancelSubscription,
   refundSubscription,
   generateRecoveryLink,
 } from "@/lib/api";
+import { cancelSubscriptionOnChain } from "@/lib/merchant-cancellation";
 
 interface CustomerDetailDrawerProps {
   isOpen: boolean;
@@ -178,9 +178,21 @@ export function CustomerDetailDrawer({
     setActionSuccess(null);
 
     try {
-      await cancelSubscription(subscriber.id, cancelReason || "Merchant cancelled");
-      setActionSuccess("Subscription successfully cancelled and vault allowance revoked.");
+      const result = await cancelSubscriptionOnChain(
+        subscriber.id,
+        cancelReason || "Merchant cancelled",
+        (message) => setActionSuccess(message),
+      );
       setShowCancelConfirm(false);
+      if (result.state === "pending") {
+        // Pulls are stopped; the reconciler or a later submit finishes the cancellation
+        setActionSuccess("Vault cancellation submitted. It is still waiting for on-chain confirmation; pulls are stopped.");
+        onSubscriberUpdated?.({ ...subscriber, status: "paused", nextPullDate: "Closing vault" });
+        return;
+      }
+      setActionSuccess(result.vaultClosed
+        ? "Subscription cancelled and the customer's vault closed on-chain."
+        : "Subscription cancelled. The vault stays open for the customer's other plans with you.");
       setTimeline((prev) => [
         {
           id: `cancel-${Date.now()}`,

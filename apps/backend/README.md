@@ -117,9 +117,12 @@ submitting a replacement. Transient failures retry after 1, 5, and 15 minutes.
 | `POST` | `/relay/submit-pull` | API key | Submit a merchant-authorized pull through the fee-bump relayer |
 | `GET` | `/relay/budget` | API key | Today's sponsored fee usage and remaining budget |
 | `POST` | `/api/relayer/sponsor` | Public (policy-checked) | Fee-bump a subscriber-signed vault-creation transaction for gasless onboarding. `/relay/sponsor-transaction` is an alias |
-| `POST` | `/subscriptions/challenge` | Public | Issue the transaction a wallet signs to prove ownership |
+| `POST` | `/subscriptions/challenge` | Public | Issue the transaction a wallet signs to prove ownership; `409 already_subscribed` while the wallet has an open subscription to the plan |
 | `POST` | `/subscriptions` | Wallet proof | Record a customer subscription after handshake |
 | `POST` | `/api/promo/validate` | Public | Quote a promo code for a plan; refusals carry a `reason` (`invalid`, `expired`, `exhausted`, `not_applicable`). Alias of `/coupons/validate` |
+| `POST` | `/subscriptions/:id/cancel` | API key | Request a cancellation: an unsigned `merchant_cancel_vault` transaction (`202`), or `200` when no vault needs closing |
+| `POST` | `/subscriptions/:id/cancel/submit` | API key | Submit the signed transaction (`signed_xdr`) or report its hash (`tx_hash`); cancels once the vault is gone |
+| `POST` | `/subscriptions/:id/cancel/abort` | API key | The signature was rejected: restore the previous status |
 | `POST` | `/subscriptions/:id/balance-reminder` | API key | Email an at-risk subscriber a top-up link (24h cooldown per subscription) |
 | `POST` | `/api-keys` | API key | Create an API key (secret shown once) |
 | `GET` | `/api-keys` | API key | List the merchant's API keys |
@@ -555,6 +558,8 @@ Content-Type: `application/json`
 1. `POST /subscriptions/challenge` with `plan_id` and `customer_wallet_address` returns `{ challenge_id, transaction, network_passphrase, expires_at }`. The transaction has sequence number 0, so it can never be submitted.
 2. Sign `transaction` with the wallet's `signTransaction` and send the result as `wallet_proof.signed_transaction`.
 
+The challenge is refused with `409 already_subscribed` while the wallet has an open subscription to the plan (#499), so a checkout that asks for it first never makes the customer sign an approval or a vault that would be refused. Send `"recovery": true` from a dunning recovery link to renew the allowance of a `past_due` subscription.
+
 A challenge is bound to one wallet and one plan, expires after 15 minutes and works once. Both routes share a per-IP limit (`SUBSCRIPTION_RATE_LIMIT_MAX`, default 20 per minute). Invalid coupon codes, here or on the coupon validation routes, are limited separately (`COUPON_FAILURE_MAX`, default 10 per 15 minutes).
 
 #### Example Request
@@ -603,15 +608,43 @@ Status: `201 Created`
   Returned when the IP exceeds the request or failed-coupon limit; see `Retry-After`.
 
 - `409 Conflict`
-  Returned if the customer is already subscribed to the plan (unique constraint on `(plan_id, customer_wallet_address)`).
+  Returned while the wallet has an open subscription to the plan (any status but `cancelled`). Only one open subscription per plan and wallet is allowed (partial unique index `subscriptions_open_plan_wallet_idx`); a customer who cancelled can subscribe again, with or without a coupon, and the cancelled row stays as history with its payments.
   ```json
   {
-    "error": "This wallet is already subscribed to this plan"
+    "error": "This wallet already has an open subscription to this plan. You can manage it in the customer portal.",
+    "code": "already_subscribed",
+    "subscription_id": "c1f7b9e0-1234-5678-9abc-def012345678",
+    "subscription_status": "active",
+    "portal_url": "https://useorbit.xyz/portal"
   }
   ```
 
 - `500 Internal Server Error`
   Returned if the database query fails.
+
+---
+
+### 5b. Cancelling a subscription (#501)
+
+Cancelling closes the customer's vault on-chain with `merchant_cancel_vault`, which needs only the merchant's signature. Until then the merchant could still call `pull_funds`. The API cannot sign for the merchant, so a cancellation takes two calls:
+
+1. `POST /subscriptions/:id/cancel` with an optional `{ "reason": "..." }`.
+   - `202 Accepted`: `{ status: "cancelling", transaction_xdr, network_passphrase, merchant_address, submit_url, abort_url }`. The subscription is now `cancelling`: automatic pulls, dunning retries and `/trigger-pull` stop at once.
+   - `200 OK`: no transaction was needed. Either the vault is already gone, or another open subscription of the same wallet with your plans still uses it (#481); then the vault stays open (`vault_closed: false`, `vault_kept_for`).
+2. Sign `transaction_xdr` with the merchant wallet, then `POST /subscriptions/:id/cancel/submit` with `{ "signed_xdr": "..." }`. If you submit it yourself, send `{ "tx_hash": "..." }` instead.
+   - `200 OK`: `get_vault` returns nothing for the pair. The subscription is `cancelled`, `subscription.cancelled` is sent (with `vault_closed` and `transaction_hash`) and its credentials are revoked. None of this happens earlier.
+   - `202 Accepted`: submitted but not confirmed yet; call again with the returned `tx_hash`.
+   - `422`: the transaction failed; the subscription is back to its previous status.
+
+If the merchant rejects the signature, `POST /subscriptions/:id/cancel/abort` restores the previous status. Every call can be repeated safely: a second `cancel` returns a fresh transaction, and `submit` or `cancel` on a cancelled subscription answers `200`.
+
+```bash
+curl -X POST http://localhost:3001/subscriptions/$ID/cancel -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" -d '{"reason":"customer request"}'
+# sign transaction_xdr with the merchant wallet, then:
+curl -X POST http://localhost:3001/subscriptions/$ID/cancel/submit -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" -d '{"signed_xdr":"<signed XDR>"}'
+```
 
 ---
 
@@ -625,17 +658,18 @@ npm run reconcile             # poll every RECONCILE_INTERVAL_MS
 npm run reconcile -- --once   # single run, exits non-zero if any errors occurred (for cron)
 ```
 
-Each run performs two passes:
+Each run performs three passes:
 
-1. **Event ingestion**: reads `vault_created`, `vault_cancelled` and `funds_pulled` events for `ORBIT_CONTRACT_ID` via `getEvents`, resuming from the cursor stored in `reconciliation_state`. A `vault_cancelled` sets matching `active`/`past_due` subscriptions to `cancelled`; a `funds_pulled` sets `next_billing_date` to the pull's ledger timestamp plus the plan interval. The cursor is saved only after every event is applied.
-2. **State sweep**: calls `get_vault` (by simulation, no fees) for every `active`/`past_due` subscription older than `RECONCILE_GRACE_SECONDS`. A missing vault cancels the subscription; otherwise `next_billing_date` is realigned to `last_pull_timestamp + interval_seconds`. This catches drift whose events are already outside the RPC's retention window.
+1. **Event ingestion**: reads `vault_created`, `vault_cancelled`, `merchant_vault_cancelled` and `funds_pulled` events for `ORBIT_CONTRACT_ID` via `getEvents`, resuming from the cursor stored in `reconciliation_state`. A cancellation event sets matching `active`/`past_due`/`cancelling` subscriptions to `cancelled`; a `funds_pulled` sets `next_billing_date` to the pull's ledger timestamp plus the plan interval. Cancelled rows are never touched, and an event older than a subscription (from the vault a returning customer had before, #499) is ignored. The cursor is saved only after every event is applied.
+2. **State sweep**: calls `get_vault` (by simulation, no fees) for every `active`/`past_due`/`cancelling` subscription older than `RECONCILE_GRACE_SECONDS`. A missing vault cancels the subscription; otherwise `next_billing_date` is realigned to `last_pull_timestamp + interval_seconds`. This catches drift whose events are already outside the RPC's retention window.
+3. **Open vaults of cancelled subscriptions** (#501): every `cancelled` subscription, however old, whose vault is still open on-chain and not used by another open subscription of the wallet with that merchant is reported as `cancelled_subscription_vault_open`. Nothing is changed: the merchant closes the vault with `POST /subscriptions/:id/cancel`, or the customer in the portal. Set `RECONCILE_CHECK_CANCELLED_VAULTS=false` to skip this pass.
 
 Safety rules:
 
 - A failed or ambiguous lookup (RPC error, archived vault entry) is logged and never treated as a cancellation.
 - Every write takes the per-subscription billing lock, so the worker never races an in-flight `/submit-pull`; locked subscriptions are skipped and retried on the next run.
 
-Each discrepancy is logged as a JSON line with `event: "reconciliation.discrepancy"` and a `type` of `vault_missing_on_chain`, `next_billing_date_drift`, `untracked_vault` or `vault_archived`, plus the subscription id, source (`event` or `ledger_state`) and ledger/tx hash where known. Every run ends with a `reconciliation.run_completed` line carrying the metrics `events_ingested`, `subscriptions_checked`, `cancelled`, `billing_dates_updated`, `skipped_locked`, `discrepancies`, `errors` and `duration_ms`.
+Each discrepancy is logged as a JSON line with `event: "reconciliation.discrepancy"` and a `type` of `vault_missing_on_chain`, `next_billing_date_drift`, `untracked_vault`, `vault_archived` or `cancelled_subscription_vault_open`, plus the subscription id, source (`event` or `ledger_state`) and ledger/tx hash where known. Every run ends with a `reconciliation.run_completed` line carrying the metrics `events_ingested`, `subscriptions_checked`, `cancelled`, `billing_dates_updated`, `skipped_locked`, `discrepancies`, `open_vaults_after_cancel`, `errors` and `duration_ms`.
 ### 6. GET /rates
 
 #### Purpose

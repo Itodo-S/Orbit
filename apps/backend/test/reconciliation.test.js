@@ -57,10 +57,12 @@ const createMemoryStore = (subscriptions) => {
     cursor: null,
     lockedIds: new Set(),
     listSubscriptions: vi.fn(async ({ offset, limit }) =>
-      rows.filter((r) => ['active', 'past_due'].includes(r.status)).slice(offset, offset + limit)),
+      rows.filter((r) => ['active', 'past_due', 'cancelling'].includes(r.status)).slice(offset, offset + limit)),
+    listCancelledSubscriptions: vi.fn(async ({ offset, limit }) =>
+      rows.filter((r) => r.status === 'cancelled').slice(offset, offset + limit)),
     findSubscriptionsByVault: vi.fn(async (user, merchant) =>
       rows.filter((r) => r.customer_wallet_address === user && r.plans.merchants.wallet_address === merchant
-        && ['active', 'past_due'].includes(r.status))),
+        && ['active', 'past_due', 'cancelling'].includes(r.status))),
     updateSubscription: vi.fn(async (id, fields) => Object.assign(rows.find((r) => r.id === id), fields)),
     withSubscriptionLock: vi.fn(async (id, fn) => {
       if (store.lockedIds.has(id)) return { skipped: true };
@@ -253,6 +255,31 @@ describe('Subscription reconciliation worker', () => {
       expect(metrics.billing_dates_updated).toBe(0);
     });
 
+    it('finishes a cancelling subscription once its vault is gone (#501)', async () => {
+      const store = createMemoryStore([
+        { id: 'sub-a', customer_wallet_address: USER_A, next_billing_date: OLD, status: 'cancelling' },
+        { id: 'sub-b', customer_wallet_address: USER_B, next_billing_date: OLD, status: 'cancelling' },
+      ]);
+      const server = createMockServer({
+        events: [makeEvent('merchant_vault_cancelled', USER_A, MERCHANT)],
+        // sub-b: the transaction landed outside the event window
+        vaults: {},
+      });
+
+      await build({ store, server }).runOnce();
+
+      expect(store.rows.map((r) => r.status)).toEqual(['cancelled', 'cancelled']);
+    });
+
+    it('leaves a cancelling subscription alone while its vault is still open', async () => {
+      const store = createMemoryStore([{ id: 'sub-a', customer_wallet_address: USER_A, next_billing_date: OLD, status: 'cancelling' }]);
+      const server = createMockServer({ vaults: { [USER_A]: vaultScVal({ lastPull: 1767225600 }) } });
+
+      await build({ store, server }).runOnce();
+
+      expect(store.rows[0]).toMatchObject({ status: 'cancelling', next_billing_date: OLD });
+    });
+
     it('cancels active and past_due subscriptions whose vault is missing on-chain', async () => {
       const store = createMemoryStore([
         { id: 'sub-a', customer_wallet_address: USER_A, next_billing_date: OLD },
@@ -419,9 +446,54 @@ describe('Subscription reconciliation worker', () => {
         billing_dates_updated: 0,
         skipped_locked: 0,
         discrepancies: 1,
+        open_vaults_after_cancel: 0,
         errors: 0,
         duration_ms: 0,
       });
+    });
+  });
+
+  describe('open vaults of cancelled subscriptions (#501)', () => {
+    it('reports a cancelled subscription, however old, whose vault is still open', async () => {
+      const store = createMemoryStore([
+        { id: 'sub-old', customer_wallet_address: USER_A, next_billing_date: OLD, status: 'cancelled', created_at: '2024-01-01T00:00:00.000Z' },
+        { id: 'sub-closed', customer_wallet_address: USER_B, next_billing_date: OLD, status: 'cancelled' },
+      ]);
+      const server = createMockServer({ vaults: { [USER_A]: vaultScVal({ lastPull: 0 }) } });
+
+      const metrics = await build({ store, server }).runOnce();
+
+      expect(metrics.open_vaults_after_cancel).toBe(1);
+      expect(discrepancies(logger)).toContainEqual(expect.objectContaining({
+        type: 'cancelled_subscription_vault_open',
+        subscription_ids: ['sub-old'],
+        customer_wallet_address: USER_A,
+        merchant_wallet_address: MERCHANT,
+      }));
+      // Reported only: nothing is written
+      expect(store.updateSubscription).not.toHaveBeenCalled();
+    });
+
+    it('does not report a vault that another open plan of the merchant still uses (#481)', async () => {
+      const store = createMemoryStore([
+        { id: 'sub-cancelled', customer_wallet_address: USER_A, next_billing_date: OLD, status: 'cancelled' },
+        { id: 'sub-addon', customer_wallet_address: USER_A, next_billing_date: OLD },
+      ]);
+      const server = createMockServer({ vaults: { [USER_A]: vaultScVal({ lastPull: 0 }) } });
+
+      const metrics = await build({ store, server }).runOnce();
+
+      expect(metrics.open_vaults_after_cancel).toBe(0);
+    });
+
+    it('can be switched off', async () => {
+      const store = createMemoryStore([{ id: 'sub-old', customer_wallet_address: USER_A, next_billing_date: OLD, status: 'cancelled' }]);
+      const server = createMockServer({ vaults: { [USER_A]: vaultScVal({ lastPull: 0 }) } });
+
+      const metrics = await build({ store, server, options: { checkCancelledVaults: false } }).runOnce();
+
+      expect(metrics.open_vaults_after_cancel).toBe(0);
+      expect(store.listCancelledSubscriptions).not.toHaveBeenCalled();
     });
   });
 
@@ -463,7 +535,7 @@ describe('Supabase reconciliation store', () => {
 
     expect(rows).toEqual([{ id: 'sub-a' }]);
     expect(mockSupabase.from).toHaveBeenCalledWith('subscriptions');
-    expect(mockSupabase.in).toHaveBeenCalledWith('status', ['active', 'past_due']);
+    expect(mockSupabase.in).toHaveBeenCalledWith('status', ['active', 'past_due', 'cancelling']);
     expect(mockSupabase.range).toHaveBeenCalledWith(100, 149);
   });
 

@@ -3,8 +3,11 @@
 // Each run has two passes:
 //   1. Event ingestion: reads vault_created / vault_cancelled / funds_pulled events from
 //      Soroban RPC getEvents, resuming from a cursor persisted in reconciliation_state.
-//   2. State sweep: calls get_vault for every active / past_due subscription, so drift is
-//      repaired even when the matching events fall outside the RPC's retention window.
+//   2. State sweep: calls get_vault for every active / past_due / cancelling subscription, so
+//      drift is repaired even when the matching events fall outside the RPC's retention window.
+//   3. Open-vault report (#501): a cancelled subscription whose vault is still open on-chain,
+//      and that no other open subscription of the wallet with that merchant needs, can still
+//      be charged with pull_funds. It is reported, never changed.
 // The ledger is the source of truth: a vault missing on-chain cancels the subscription and
 // next_billing_date is realigned to last_pull_timestamp + interval_seconds.
 require('dotenv').config();
@@ -17,8 +20,9 @@ const { withBillingLock } = require('./idempotency');
 // merchant_vault_cancelled is emitted by merchant_cancel_vault (#501)
 const TRACKED_EVENTS = ['vault_created', 'vault_cancelled', 'merchant_vault_cancelled', 'funds_pulled'];
 const CANCELLATION_EVENTS = ['vault_cancelled', 'merchant_vault_cancelled'];
-// Statuses that imply a live vault exists on-chain
-const RECONCILED_STATUSES = ['active', 'past_due'];
+// Statuses that imply a live vault exists on-chain. 'cancelling' (#501) waits for the
+// merchant_cancel_vault transaction: once the vault is gone it becomes 'cancelled'.
+const RECONCILED_STATUSES = ['active', 'past_due', 'cancelling'];
 const EVENT_CURSOR_ID = 'soroban_events';
 
 const DEFAULTS = {
@@ -31,6 +35,7 @@ const DEFAULTS = {
     // Subscriptions newer than this may be ahead of the RPC node that serves get_vault
     graceSeconds: 300,
     lockTtlSeconds: 60,
+    checkCancelledVaults: true,
 };
 
 const SUBSCRIPTION_COLUMNS = `
@@ -57,6 +62,17 @@ const createSupabaseStore = (supabase, { lockTtlSeconds = DEFAULTS.lockTtlSecond
             .from('subscriptions')
             .select(SUBSCRIPTION_COLUMNS)
             .in('status', RECONCILED_STATUSES)
+            .order('id')
+            .range(offset, offset + limit - 1);
+        if (error) throw error;
+        return data ?? [];
+    },
+
+    async listCancelledSubscriptions({ offset, limit }) {
+        const { data, error } = await supabase
+            .from('subscriptions')
+            .select(SUBSCRIPTION_COLUMNS)
+            .eq('status', 'cancelled')
             .order('id')
             .range(offset, offset + limit - 1);
         if (error) throw error;
@@ -190,6 +206,7 @@ const createReconciler = ({
         billing_dates_updated: 0,
         skipped_locked: 0,
         discrepancies: 0,
+        open_vaults_after_cancel: 0,
         errors: 0,
     });
 
@@ -226,7 +243,7 @@ const createReconciler = ({
     };
 
     const alignBillingDate = async (metrics, sub, lastPullSeconds, intervalSeconds, source, extra = {}) => {
-        if (sub.status === 'cancelled') return;
+        if (sub.status === 'cancelled' || sub.status === 'cancelling') return;
         const expectedSeconds = lastPullSeconds + intervalSeconds;
         const storedSeconds = toUnixSeconds(sub.next_billing_date);
         if (storedSeconds === expectedSeconds) return;
@@ -336,16 +353,20 @@ const createReconciler = ({
         if (cursor) await store.saveEventCursor(cursor, latestLedger);
     };
 
-    const sweepSubscriptions = async (metrics) => {
-        const cutoffSeconds = Math.floor(now() / 1000) - opts.graceSeconds;
+    const createVaultLookup = () => {
         const vaultCache = new Map();
-        const lookup = (user, merchant) => {
+        return (user, merchant) => {
             const key = vaultKey(user, merchant);
             if (!vaultCache.has(key)) {
                 vaultCache.set(key, fetchVault(server, { contractId, networkPassphrase }, user, merchant));
             }
             return vaultCache.get(key);
         };
+    };
+
+    // Returns the vault keys that an open subscription still needs
+    const sweepSubscriptions = async (metrics, lookup) => {
+        const cutoffSeconds = Math.floor(now() / 1000) - opts.graceSeconds;
 
         // Collect first: cancelling rows while paging by offset would shift later pages
         const subs = [];
@@ -354,6 +375,9 @@ const createReconciler = ({
             subs.push(...page);
             if (page.length < opts.subscriptionPageSize) break;
         }
+        const neededVaults = new Set(subs
+            .filter((sub) => sub.status !== 'cancelling')
+            .map((sub) => vaultKey(sub.customer_wallet_address, sub.plans?.merchants?.wallet_address)));
 
         for (const sub of subs) {
             if (sub.created_at && toUnixSeconds(sub.created_at) > cutoffSeconds) continue;
@@ -375,6 +399,40 @@ const createReconciler = ({
                 logger.error('reconciliation.subscription_failed', { subscription_id: sub.id, error: err.message });
             }
         }
+        return neededVaults;
+    };
+
+    // #501: cancelled subscriptions, however old, whose vault the merchant can still pull from
+    const reportOpenVaultsOfCancelled = async (metrics, lookup, neededVaults) => {
+        const byVault = new Map();
+        for (let offset = 0; ; offset += opts.subscriptionPageSize) {
+            const page = await store.listCancelledSubscriptions({ offset, limit: opts.subscriptionPageSize });
+            for (const sub of page) {
+                const merchant = sub.plans?.merchants?.wallet_address;
+                const key = vaultKey(sub.customer_wallet_address, merchant);
+                // Another open plan of the same merchant still uses this vault (#481)
+                if (!merchant || neededVaults.has(key)) continue;
+                if (!byVault.has(key)) byVault.set(key, { user: sub.customer_wallet_address, merchant, subs: [] });
+                byVault.get(key).subs.push(sub);
+            }
+            if (page.length < opts.subscriptionPageSize) break;
+        }
+
+        for (const { user, merchant, subs } of byVault.values()) {
+            try {
+                const result = await lookup(user, merchant);
+                if (result.state !== 'found') continue;
+                metrics.open_vaults_after_cancel += 1;
+                discrepancy(metrics, 'cancelled_subscription_vault_open', {
+                    subscription_ids: subs.map((sub) => sub.id),
+                    customer_wallet_address: user,
+                    merchant_wallet_address: merchant,
+                });
+            } catch (err) {
+                metrics.errors += 1;
+                logger.error('reconciliation.open_vault_check_failed', { customer_wallet_address: user, error: err.message });
+            }
+        }
     };
 
     const runOnce = async () => {
@@ -388,11 +446,23 @@ const createReconciler = ({
             logger.error('reconciliation.event_ingestion_failed', { error: err.message });
         }
 
+        const lookup = createVaultLookup();
+        let neededVaults = null;
         try {
-            await sweepSubscriptions(metrics);
+            neededVaults = await sweepSubscriptions(metrics, lookup);
         } catch (err) {
             metrics.errors += 1;
             logger.error('reconciliation.sweep_failed', { error: err.message });
+        }
+
+        // Without the open subscriptions, a vault another plan still needs could be misreported
+        if (opts.checkCancelledVaults && neededVaults && store.listCancelledSubscriptions) {
+            try {
+                await reportOpenVaultsOfCancelled(metrics, lookup, neededVaults);
+            } catch (err) {
+                metrics.errors += 1;
+                logger.error('reconciliation.open_vault_report_failed', { error: err.message });
+            }
         }
 
         logger.info('reconciliation.run_completed', { ...metrics, duration_ms: now() - startedAt });
@@ -434,6 +504,9 @@ const reconcilerFromEnv = () => {
     const options = Object.fromEntries(Object.entries({
         eventLookbackLedgers: envNumber('RECONCILE_EVENT_LOOKBACK_LEDGERS'),
         graceSeconds: envNumber('RECONCILE_GRACE_SECONDS'),
+        checkCancelledVaults: process.env.RECONCILE_CHECK_CANCELLED_VAULTS
+            ? process.env.RECONCILE_CHECK_CANCELLED_VAULTS !== 'false'
+            : undefined,
     }).filter(([, value]) => value !== undefined));
 
     return createReconciler({
