@@ -374,6 +374,8 @@ describe('Subscription reconciliation worker', () => {
         cancelled: 1,
         billing_dates_updated: 0,
         skipped_locked: 0,
+        terms_mismatches: 0,
+        plan_changes_adopted: 0,
         discrepancies: 1,
         errors: 0,
         duration_ms: 0,
