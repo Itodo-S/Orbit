@@ -8,7 +8,7 @@ import { Brand } from "@/components/layout/brand";
 import { connectFreighter } from "@/lib/freighter";
 import { ORBIT_API_URL } from "@/lib/api";
 import { LocaleSwitcher } from "@/components/layout/locale-switcher";
-import { createCheckoutVault, proveWallet } from "@/lib/checkout-soroban";
+import { createCheckoutVault, proveWallet, SubscriptionRefusedError } from "@/lib/checkout-soroban";
 import { DunningGraceBanner } from "@/components/dashboard/dunning-grace-banner";
 
 interface HostedLinkOptions {
@@ -38,6 +38,7 @@ export default function HostedCheckoutPage({ params }: { params: Promise<{ id: s
   const [notFound, setNotFound] = useState(false);
   const [address, setAddress] = useState("");
   const [error, setError] = useState("");
+  const [portalUrl, setPortalUrl] = useState(""); // #499
   const [processing, setProcessing] = useState(false);
   const [txHash, setTxHash] = useState("");
   const [termsAgreed, setTermsAgreed] = useState(false);
@@ -130,11 +131,13 @@ export default function HostedCheckoutPage({ params }: { params: Promise<{ id: s
 
   const authorize = async () => {
     if (!plan) return;
-    setProcessing(true); setError("");
+    setProcessing(true); setError(""); setPortalUrl("");
     try {
       const recurring = plan.type !== "one_time";
-      // Signed before any payment, so declining it costs the customer nothing (#411)
-      const walletProof = await proveWallet(ORBIT_API_URL, plan.id, address);
+      const recovering = new URLSearchParams(window.location.search).get("recovery") === "true";
+      // Signed before any payment, so declining it costs the customer nothing (#411).
+      // A wallet that already has an open subscription is refused here, before signing (#499).
+      const walletProof = await proveWallet(ORBIT_API_URL, plan.id, address, { recovery: recovering });
       const result = await createCheckoutVault({ address, merchant: plan.merchants.wallet_address,
         amount: Number(plan.usdc_amount), interval: Number(plan.interval_seconds), cycles: recurring ? 12 : 1 });
       const recordSubscription = (proof: typeof walletProof) => fetch(`${ORBIT_API_URL}/subscriptions`, { method: "POST", headers: { "content-type": "application/json" },
@@ -144,13 +147,18 @@ export default function HostedCheckoutPage({ params }: { params: Promise<{ id: s
           ...(customerEmail.trim() ? { metadata: { customer_email: customerEmail.trim() } } : {}) }) });
       let response = await recordSubscription(walletProof);
       // The proof can expire during a slow on-chain handshake; the vault already exists, so sign again
-      if (response.status === 401) response = await recordSubscription(await proveWallet(ORBIT_API_URL, plan.id, address));
-      const recovering = new URLSearchParams(window.location.search).get("recovery") === "true";
+      if (response.status === 401) response = await recordSubscription(await proveWallet(ORBIT_API_URL, plan.id, address, { recovery: recovering }));
       // Recovery renews an existing allowance; the subscription stays past_due
       // until the merchant settles a real pull. An existing record is expected.
-      if (!response.ok && !(recovering && response.status === 409)) throw new Error((await response.json()).error || "The subscription could not be recorded.");
+      if (!response.ok && !(recovering && response.status === 409)) {
+        const failure = await response.json().catch(() => ({}));
+        throw new SubscriptionRefusedError(failure.error || "The subscription could not be recorded.", failure.code, failure.portal_url);
+      }
       setTxHash(result.vaultHash);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Authorization failed."); }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Authorization failed.");
+      setPortalUrl(reason instanceof SubscriptionRefusedError && reason.code === "already_subscribed" ? reason.portalUrl || "" : "");
+    }
     finally { setProcessing(false); }
   };
 
@@ -315,7 +323,7 @@ export default function HostedCheckoutPage({ params }: { params: Promise<{ id: s
                 </button>
               </>
             )}
-            {error && <p role="alert" className="text-sm text-red-600 text-center">{error}</p>}
+            {error && <p role="alert" className="text-sm text-red-600 text-center">{error}{portalUrl && <> <a href={portalUrl} className="underline font-medium">Open the customer portal</a></>}</p>}
           </>
         )}
       </div></section></main>

@@ -3,7 +3,7 @@ import test from 'node:test';
 import { Account, BASE_FEE, Keypair, Networks, Operation, TransactionBuilder } from '@stellar/stellar-sdk';
 import { PasskeyWalletAdapter } from '../src/passkey.js';
 import { SessionWalletAdapter } from '../src/sessionKey.js';
-import { proveWallet } from '../src/walletProof.js';
+import { proveWallet, requestWalletChallenge } from '../src/walletProof.js';
 
 const keypair = Keypair.random();
 const challengeXdr = (sequence) => new TransactionBuilder(new Account(keypair.publicKey(), sequence), {
@@ -39,4 +39,26 @@ test('surfaces the backend error and a declined signature', async () => {
   await assert.rejects(prove({}, { ok: false, json: async () => ({ error: 'Slow down' }) }), /Slow down/);
   const wallet = { signTransaction: async () => { throw new Error('User declined'); } };
   await assert.rejects(prove(wallet, ok(challengeXdr('-1'))), /User declined/);
+});
+
+test('an already subscribed wallet is refused before anything is signed (#499)', async () => {
+  const wallet = { signTransaction: () => assert.fail('the wallet must not be asked to sign') };
+  const refusal = { ok: false, status: 409, json: async () => ({
+    error: 'This wallet already has an open subscription to this plan.',
+    code: 'already_subscribed',
+    portal_url: 'https://useorbit.xyz/portal',
+  }) };
+  await assert.rejects(prove(wallet, refusal), (error) => error.code === 'already_subscribed'
+    && error.status === 409
+    && error.portalUrl === 'https://useorbit.xyz/portal'
+    && /open subscription/.test(error.message));
+});
+
+test('dunning recovery asks for its challenge with recovery: true', async () => {
+  const calls = [];
+  await requestWalletChallenge({
+    apiUrl: 'https://api.test', address: keypair.publicKey(), planId: 'plan-1', recovery: true,
+    fetchImpl: async (url, init) => { calls.push(JSON.parse(init.body)); return ok(challengeXdr('-1')); },
+  });
+  assert.deepEqual(calls, [{ plan_id: 'plan-1', customer_wallet_address: keypair.publicKey(), recovery: true }]);
 });

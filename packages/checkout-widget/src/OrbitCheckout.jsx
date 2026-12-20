@@ -46,7 +46,6 @@ import {
   authorizePlan,
   authorizePlanAtomic,
   PendingTransactionError,
-  pollTransaction,
   preflightPlan,
 } from "./soroban";
 import {
@@ -89,7 +88,7 @@ import {
   allbridgeUrl,
   watchForBridgedFunds,
 } from "./bridge";
-import { savePendingSession, loadPendingSession, clearPendingSession } from "./pendingSession"; // #265
+import { savePendingTransaction, loadPendingTransaction, clearPendingTransaction, resumePendingTransaction } from "./pendingSession"; // #265, #502
 import { createTranslator } from "./i18n"; // #264
 import {
   buildShareText,
@@ -108,13 +107,12 @@ import {
   prioritizeWalletChoices,
 } from "./walletDetection";
 import { parseReferralCode } from "./referral"; // #351
-import { proveWallet } from "./walletProof"; // #411
+import { proveWallet, requestWalletChallenge, signWalletChallenge } from "./walletProof"; // #411, #499
 import { initWalletAccountWatcher, promptWalletAccountSwitch } from "./accountSwitcher"; // #352
 import { DEFAULT_SANDBOX_SETTINGS, SANDBOX_PUBLIC_KEY, dispatchSandboxSubscription } from "./sandbox.js"; // #355
 import { SandboxToolbar } from "./SandboxToolbar.jsx"; // #355
 
 const STORAGE_KEY = "orbit:selected-wallet";
-const PENDING_KEY = "orbit:pending-transaction";
 const MOBILE_CONNECT_KEY = "orbit:mobile-connect-pending";
 const MOBILE_CONNECT_EXPIRY_MS = 10 * 60 * 1000;
 /** Extended signing timeout for hardware wallets such as Ledger (#267). */
@@ -315,6 +313,8 @@ customClasses = {},
   });
   const [loading, setLoading] = useState(!planData);
   const [error, setError] = useState("");
+  // #499: customer portal link shown with an "already subscribed" refusal
+  const [portalUrl, setPortalUrl] = useState("");
   const [address, setAddress] = useState("");
   const [showWallets, setShowWallets] = useState(false);
 
@@ -908,56 +908,34 @@ customClasses = {},
     };
   }, [incomingChannelId, apiUrl]);
 
-  // #265 — session recovery: also check sessionStorage for a non-expired pending session
+  // Transaction recovery (#265, #502): after a reload, keep waiting for a submitted
+  // transaction on the RPC and network it was sent to
   useEffect(() => {
-    const session = loadPendingSession();
-    if (session) {
-      // Merge into the PENDING_KEY transaction shape so the existing poll picks it up
-      if (!localStorage.getItem(PENDING_KEY)) {
-        localStorage.setItem(
-          PENDING_KEY,
-          JSON.stringify({ hash: session.hash, stage: session.stage }),
-        );
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    const saved = localStorage.getItem(PENDING_KEY);
-    if (!saved) return undefined;
-    let transaction;
-    try {
-      transaction = JSON.parse(saved);
-    } catch {
-      localStorage.removeItem(PENDING_KEY);
-      return undefined;
-    }
+    const transaction = loadPendingTransaction({ defaults: { rpcUrl, networkPassphrase } });
+    if (!transaction) return undefined;
+    let active = true;
     setPending(transaction);
-    pollTransaction(new rpc.Server(rpcUrl), transaction.hash, {
-      onProgress: ({ remainingMs }) =>
-        setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
-    })
-      .then(() => {
-        localStorage.removeItem(PENDING_KEY);
-        clearPendingSession(); // #265: clear sessionStorage on success
-        setPending(null);
-        if (transaction.stage === "approval") {
-          setError(
-            "USDC authorization confirmed. Reconnect your wallet and complete the vault subscription.",
-          );
-        } else {
-          setReceipt({ vaultHash: transaction.hash, recovered: true });
-        }
-      })
-      .catch((reason) => {
-        if (!(reason instanceof PendingTransactionError)) {
-          localStorage.removeItem(PENDING_KEY);
-          clearPendingSession(); // #265: clear sessionStorage on final failure
-          setPending(null);
-        }
-      });
-    return undefined;
-  }, [rpcUrl]);
+    void resumePendingTransaction({
+      transaction,
+      createServer: (url) => new rpc.Server(url),
+      onProgress: ({ remainingMs }) => active && setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
+    }).then(({ status, error: failure }) => {
+      if (!active || status === "pending") return; // still unknown: "Check Again" stays available
+      setPending(null);
+      if (status === "failed") {
+        setError(failure?.message || "Stellar rejected the earlier transaction. You can try again.");
+      } else if (transaction.stage === "approval") {
+        setError("USDC authorization confirmed. Reconnect your wallet and complete the vault subscription.");
+      } else {
+        setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
+      }
+    });
+    return () => {
+      active = false;
+    };
+    // Runs once on load; a saved transaction carries its own RPC and network
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Restore a mobile app-switch handoff (#220): we left for LOBSTR/Hana's own app and may be
   // returning to this same tab, or to a reloaded one if the OS reclaimed it under memory pressure.
@@ -1528,6 +1506,7 @@ customClasses = {},
       }, HW_SIGN_TIMEOUT_MS);
     }
     setError("");
+    setPortalUrl("");
     try {
       if (isDemo) {
         setReceipt({ demo: true });
@@ -1536,6 +1515,14 @@ customClasses = {},
 
       const planToUse = activePlan || plan;
       const activeWallet = passkeyAdapter || StellarWalletsKit;
+      // #499: ask for the wallet challenge before anything else. The backend refuses
+      // it when the subscription would be refused, so the customer signs nothing:
+      // no smart-wallet deployment, no proof, no allowance and no vault.
+      const firstChallenge = await requestWalletChallenge({
+        apiUrl,
+        address,
+        planId: plan.id || planId,
+      });
       const preflight = await preflightPlan({
         wallet: activeWallet,
         address,
@@ -1579,7 +1566,12 @@ customClasses = {},
           planId: plan.id || planId,
           networkPassphrase,
         });
-      const walletProof = await requestProof();
+      const walletProof = await signWalletChallenge({
+        wallet: activeWallet,
+        address,
+        challenge: firstChallenge,
+        networkPassphrase,
+      });
       setConfirming(true);
       setConfirmingSeconds(60);
 
@@ -1605,17 +1597,9 @@ customClasses = {},
             routerAddress: planToUse.swap_router_address,
             maxInputStroops: swapQuote.maxInputStroops,
             onSubmitted: ({ stage, hash }) => {
-              localStorage.setItem(
-                PENDING_KEY,
-                JSON.stringify({ stage, hash, planId: planToUse.id || planId }),
-              );
-              savePendingSession({
-                hash,
-                stage,
-                planId: planToUse.id || planId,
-                merchantAddress: planToUse.merchant_address,
-              }); // #265
-              setPending({ stage, hash });
+              const entry = { stage, hash, planId: planToUse.id || planId, rpcUrl, networkPassphrase };
+              savePendingTransaction(entry);
+              setPending(entry);
             },
             onProgress: ({ remainingMs }) =>
               setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
@@ -1639,16 +1623,9 @@ customClasses = {},
           includeTrustline: true,
           baseFee: feeBreakdown.feePerOpStroops,
           onSubmitted: ({ stage, hash, sponsored }) => {
-            localStorage.setItem(
-              PENDING_KEY,
-              JSON.stringify({
-                stage,
-                hash,
-                planId: planToUse.id || planId,
-                sponsored,
-              }),
-            );
-            setPending({ stage, hash, sponsored });
+            const entry = { stage, hash, planId: planToUse.id || planId, sponsored, rpcUrl, networkPassphrase };
+            savePendingTransaction(entry);
+            setPending(entry);
           },
           onProgress: ({ remainingMs }) =>
             setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
@@ -1681,11 +1658,9 @@ customClasses = {},
           baseFee: feeBreakdown.feePerOpStroops,
           preflight,
           onSubmitted: ({ stage, hash }) => {
-            localStorage.setItem(
-              PENDING_KEY,
-              JSON.stringify({ stage, hash, planId: plan.id || planId }),
-            );
-            setPending({ stage, hash });
+            const entry = { stage, hash, planId: plan.id || planId, rpcUrl: activeRpcUrl, networkPassphrase };
+            savePendingTransaction(entry);
+            setPending(entry);
           },
           onProgress: ({ remainingMs }) =>
             setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
@@ -1715,10 +1690,13 @@ customClasses = {},
       // The proof can expire during a slow on-chain handshake; the vault already exists, so sign again
       if (response.status === 401) response = await recordSubscription(await requestProof());
 
-      if (!response.ok)
-        throw new Error(
-          (await response.json()).error || "Could not record the subscription.",
-        );
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        const recordError = new Error(failure.error || "Could not record the subscription.");
+        recordError.code = failure.code;
+        recordError.portalUrl = failure.portal_url;
+        throw recordError;
+      }
       const payload = await response.json();
       const subscription = payload.subscription || payload;
       if (incomingChannelId && !isDemo) {
@@ -1735,7 +1713,7 @@ customClasses = {},
           customerWalletAddress: address,
         });
       }
-      localStorage.removeItem(PENDING_KEY);
+      clearPendingTransaction();
       setPending(null);
       setReceipt(hashes);
       const subscriptionEventPayload = {
@@ -1753,14 +1731,23 @@ customClasses = {},
       onSuccess?.(subscriptionEventPayload);
     } catch (reason) {
       if (reason instanceof PendingTransactionError) {
-        setPending({ stage: "transaction", hash: reason.hash });
+        // Not a failure: the saved entry keeps the RPC and network it was sent to
+        setPending((current) => (current?.hash === reason.hash
+          ? current
+          : { stage: "transaction", hash: reason.hash, rpcUrl: activeRpcUrl, networkPassphrase }));
       } else {
         const message =
           reason?.message ||
           "Authorization failed. No subscription was recorded.";
+        const alreadySubscribed = reason?.code === "already_subscribed";
         setError(message);
-        dispatch("orbit:error", { message });
-        onError?.({ code: "SUBSCRIBE_FAILED", message });
+        setPortalUrl(alreadySubscribed && reason.portalUrl ? reason.portalUrl : "");
+        dispatch("orbit:error", { message, ...(alreadySubscribed ? { code: "ALREADY_SUBSCRIBED", portalUrl: reason.portalUrl } : {}) });
+        onError?.({
+          code: alreadySubscribed ? "ALREADY_SUBSCRIBED" : "SUBSCRIBE_FAILED",
+          message,
+          ...(alreadySubscribed ? { portalUrl: reason.portalUrl } : {}),
+        });
       }
     } finally {
       setConfirming(false);
@@ -1774,22 +1761,23 @@ customClasses = {},
     setError("");
     setConfirming(true);
     try {
-      await pollTransaction(new rpc.Server(rpcUrl), pending.hash, {
-        onProgress: ({ remainingMs }) =>
-          setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
+      const transaction = { rpcUrl: activeRpcUrl, networkPassphrase, ...pending };
+      const { status, error: failure } = await resumePendingTransaction({
+        transaction,
+        createServer: (url) => new rpc.Server(url),
+        onProgress: ({ remainingMs }) => setConfirmingSeconds(Math.ceil(remainingMs / 1000)),
       });
-      localStorage.removeItem(PENDING_KEY);
+      if (status === "pending") return; // still unknown: never reported as failed
       setPending(null);
-      if (pending.stage === "approval") {
+      if (status === "failed") {
+        setError(failure.message);
+      } else if (transaction.stage === "approval") {
         setError(
           "USDC authorization confirmed. Reconnect your wallet and complete the vault subscription.",
         );
       } else {
-        setReceipt({ vaultHash: pending.hash, recovered: true });
+        setReceipt({ vaultHash: transaction.hash, recovered: true, networkPassphrase: transaction.networkPassphrase });
       }
-    } catch (reason) {
-      if (!(reason instanceof PendingTransactionError))
-        setError(reason.message);
     } finally {
       setConfirming(false);
       setProcessing(false);
@@ -2493,7 +2481,7 @@ customClasses = {},
           <code>{pending.hash}</code>
           <p>
             <a
-              href={`https://stellar.expert/explorer/testnet/tx/${pending.hash}`}
+              href={explorerTxUrl(pending.hash, (pending.networkPassphrase || networkPassphrase) === Networks.PUBLIC)}
               target="_blank"
               rel="noreferrer"
             >
@@ -2538,7 +2526,7 @@ customClasses = {},
           {receipt.mobile && <p>Mobile wallet approval verified on Stellar.</p>}
           {receipt.vaultHash && (
             <a
-              href={explorerTxUrl(receipt.vaultHash, networkPassphrase === Networks.PUBLIC)}
+              href={explorerTxUrl(receipt.vaultHash, (receipt.networkPassphrase || networkPassphrase) === Networks.PUBLIC)}
               target="_blank"
               rel="noreferrer"
             >
@@ -2546,7 +2534,7 @@ customClasses = {},
             </a>
           )}
           {receipt.vaultHash && !receipt.demo && (() => {
-            const isMainnet = networkPassphrase === Networks.PUBLIC;
+            const isMainnet = (receipt.networkPassphrase || networkPassphrase) === Networks.PUBLIC;
             const details = {
               merchant: plan.merchants?.name || "Orbit merchant",
               plan: plan.name,
@@ -2971,6 +2959,14 @@ customClasses = {},
       {error && (
         <p role="alert" style={styles.error}>
           {error}
+          {portalUrl && (
+            <>
+              {" "}
+              <a href={portalUrl} target="_blank" rel="noopener noreferrer">
+                Open the customer portal
+              </a>
+            </>
+          )}
         </p>
       )}
 

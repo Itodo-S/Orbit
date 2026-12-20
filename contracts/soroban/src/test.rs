@@ -4460,6 +4460,120 @@ fn test_recurring_loyalty_discount_unlocks_after_completed_cycles() {
 }
 
 #[test]
+fn test_funds_pulled_event_reports_discounted_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token);
+    StellarAssetClient::new(&env, &token).mint(&user, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    token_client.approve(&user, &contract_id, &1_000, &2_000_000);
+    orbit.create_vault(&user, &merchant, &token, &100, &100);
+    orbit.configure_vault_loyalty_schedule(
+        &user,
+        &merchant,
+        &soroban_sdk::vec![
+            &env,
+            LoyaltyDiscountTier {
+                cycle_count: 1,
+                discount_bps: 2000,
+            },
+        ],
+    );
+
+    env.ledger().set_timestamp(1_000);
+    orbit.pull_funds(&user, &merchant); // full price, reaches 1 completed cycle
+    let merchant_after_first = token_client.balance(&merchant);
+    assert_eq!(merchant_after_first, 100);
+
+    env.ledger().set_timestamp(1_100);
+    orbit.pull_funds(&user, &merchant); // discounted 20%
+    let merchant_after_second = token_client.balance(&merchant);
+    assert_eq!(merchant_after_second, 180);
+
+    let pull_topics = soroban_sdk::vec![
+        &env,
+        Symbol::new(&env, "funds_pulled").to_val(),
+        user.clone().to_val(),
+        merchant.clone().to_val(),
+    ];
+    let pull_data = (80i128, 1_100u64).into_val(&env);
+    let expected = soroban_sdk::vec![&env, (contract_id.clone(), pull_topics, pull_data)];
+    let all = env.events().all().filter_by_contract(&contract_id);
+    let mut found = false;
+    let mut i = 0;
+    while i < all.len() {
+        let ev = all.get(i).unwrap();
+        if ev == expected.get(0).unwrap() {
+            found = true;
+        }
+        i += 1;
+    }
+    assert!(found);
+}
+
+#[test]
+fn test_funds_pulled_event_reports_stake_discount_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token);
+    StellarAssetClient::new(&env, &token).mint(&user, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    let tiers = soroban_sdk::vec![
+        &env,
+        LoyaltyTier {
+            min_lock_amount: 50,
+            discount_bps: 2000,
+        },
+    ];
+    orbit.configure_loyalty_tiers(&merchant, &tiers);
+    token_client.approve(&user, &contract_id, &1_000, &2_000_000);
+    orbit.stake_loyalty_tokens(&user, &token, &50, &10_000);
+    orbit.create_vault(&user, &merchant, &token, &100, &100);
+
+    env.ledger().set_timestamp(1_000);
+    orbit.pull_funds(&user, &merchant);
+
+    assert_eq!(token_client.balance(&merchant), 80);
+    let pull_topics = soroban_sdk::vec![
+        &env,
+        Symbol::new(&env, "funds_pulled").to_val(),
+        user.clone().to_val(),
+        merchant.clone().to_val(),
+    ];
+    let pull_data = (80i128, 1_000u64).into_val(&env);
+    let expected = soroban_sdk::vec![&env, (contract_id.clone(), pull_topics, pull_data)];
+    let all = env.events().all().filter_by_contract(&contract_id);
+    let mut found = false;
+    let mut i = 0;
+    while i < all.len() {
+        let ev = all.get(i).unwrap();
+        if ev == expected.get(0).unwrap() {
+            found = true;
+        }
+        i += 1;
+    }
+    assert!(found);
+}
+
+
+
+#[test]
 #[should_panic]
 fn test_loyalty_unstake_before_lock_elapses_is_rejected() {
     let env = Env::default();

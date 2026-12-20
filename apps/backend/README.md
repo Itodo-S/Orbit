@@ -117,9 +117,12 @@ submitting a replacement. Transient failures retry after 1, 5, and 15 minutes.
 | `POST` | `/relay/submit-pull` | API key | Submit a merchant-authorized pull through the fee-bump relayer |
 | `GET` | `/relay/budget` | API key | Today's sponsored fee usage and remaining budget |
 | `POST` | `/api/relayer/sponsor` | Public (policy-checked) | Fee-bump a subscriber-signed vault-creation transaction for gasless onboarding. `/relay/sponsor-transaction` is an alias |
-| `POST` | `/subscriptions/challenge` | Public | Issue the transaction a wallet signs to prove ownership |
+| `POST` | `/subscriptions/challenge` | Public | Issue the transaction a wallet signs to prove ownership; `409 already_subscribed` while the wallet has an open subscription to the plan |
 | `POST` | `/subscriptions` | Wallet proof | Record a customer subscription after handshake |
 | `POST` | `/api/promo/validate` | Public | Quote a promo code for a plan; refusals carry a `reason` (`invalid`, `expired`, `exhausted`, `not_applicable`). Alias of `/coupons/validate` |
+| `POST` | `/subscriptions/:id/cancel` | API key | Request a cancellation: an unsigned `merchant_cancel_vault` transaction (`202`), or `200` when no vault needs closing |
+| `POST` | `/subscriptions/:id/cancel/submit` | API key | Submit the signed transaction (`signed_xdr`) or report its hash (`tx_hash`); cancels once the vault is gone |
+| `POST` | `/subscriptions/:id/cancel/abort` | API key | The signature was rejected: restore the previous status |
 | `POST` | `/subscriptions/:id/balance-reminder` | API key | Email an at-risk subscriber a top-up link (24h cooldown per subscription) |
 | `POST` | `/api-keys` | API key | Create an API key (secret shown once) |
 | `GET` | `/api-keys` | API key | List the merchant's API keys |
@@ -133,8 +136,10 @@ submitting a replacement. Transient failures retry after 1, 5, and 15 minutes.
 | `GET` | `/plans/:id/price-schedules` | API key | List a plan's scheduled price changes |
 | `POST` | `/plans/:id/price-schedules` | API key | Schedule a future plan price change |
 | `DELETE` | `/price-schedules/:id` | API key | Cancel a scheduled price change |
-| `POST` | `/price-schedules/process` | API key | Run the notice/apply pipeline once |
-| `POST` | `/price-reauthorizations/:token/authorize` | Public | Subscriber accepts updated allowance terms |
+| `POST` | `/price-schedules/process` | API key | Run the price change pipeline once for the caller's own schedules |
+| `GET` | `/price-reauthorizations/:token` | Public (token) | Price change shown on the approval page |
+| `POST` | `/price-reauthorizations/:token/prepare` | Public (token) | Unsigned allowance and `update_vault_terms` transactions |
+| `POST` | `/price-reauthorizations/:token/authorize` | Public (token) | Record the approval once the vault charges the new price |
 | `GET` | `/webhooks/dead-letters` | Merchant | Webhook deliveries that failed every retry (`merchant_id` query) |
 | `POST` | `/webhooks/dead-letters/:id/replay` | Merchant | Re-send a dead-lettered delivery once (`merchant_id` body) |
 | `GET` | `/metrics` | `METRICS_TOKEN` | Prometheus metrics |
@@ -555,6 +560,8 @@ Content-Type: `application/json`
 1. `POST /subscriptions/challenge` with `plan_id` and `customer_wallet_address` returns `{ challenge_id, transaction, network_passphrase, expires_at }`. The transaction has sequence number 0, so it can never be submitted.
 2. Sign `transaction` with the wallet's `signTransaction` and send the result as `wallet_proof.signed_transaction`.
 
+The challenge is refused with `409 already_subscribed` while the wallet has an open subscription to the plan (#499), so a checkout that asks for it first never makes the customer sign an approval or a vault that would be refused. Send `"recovery": true` from a dunning recovery link to renew the allowance of a `past_due` subscription.
+
 A challenge is bound to one wallet and one plan, expires after 15 minutes and works once. Both routes share a per-IP limit (`SUBSCRIPTION_RATE_LIMIT_MAX`, default 20 per minute). Invalid coupon codes, here or on the coupon validation routes, are limited separately (`COUPON_FAILURE_MAX`, default 10 per 15 minutes).
 
 #### Example Request
@@ -603,15 +610,43 @@ Status: `201 Created`
   Returned when the IP exceeds the request or failed-coupon limit; see `Retry-After`.
 
 - `409 Conflict`
-  Returned if the customer is already subscribed to the plan (unique constraint on `(plan_id, customer_wallet_address)`).
+  Returned while the wallet has an open subscription to the plan (any status but `cancelled`). Only one open subscription per plan and wallet is allowed (partial unique index `subscriptions_open_plan_wallet_idx`); a customer who cancelled can subscribe again, with or without a coupon, and the cancelled row stays as history with its payments.
   ```json
   {
-    "error": "This wallet is already subscribed to this plan"
+    "error": "This wallet already has an open subscription to this plan. You can manage it in the customer portal.",
+    "code": "already_subscribed",
+    "subscription_id": "c1f7b9e0-1234-5678-9abc-def012345678",
+    "subscription_status": "active",
+    "portal_url": "https://useorbit.xyz/portal"
   }
   ```
 
 - `500 Internal Server Error`
   Returned if the database query fails.
+
+---
+
+### 5b. Cancelling a subscription (#501)
+
+Cancelling closes the customer's vault on-chain with `merchant_cancel_vault`, which needs only the merchant's signature. Until then the merchant could still call `pull_funds`. The API cannot sign for the merchant, so a cancellation takes two calls:
+
+1. `POST /subscriptions/:id/cancel` with an optional `{ "reason": "..." }`.
+   - `202 Accepted`: `{ status: "cancelling", transaction_xdr, network_passphrase, merchant_address, submit_url, abort_url }`. The subscription is now `cancelling`: automatic pulls, dunning retries and `/trigger-pull` stop at once.
+   - `200 OK`: no transaction was needed. Either the vault is already gone, or another open subscription of the same wallet with your plans still uses it (#481); then the vault stays open (`vault_closed: false`, `vault_kept_for`).
+2. Sign `transaction_xdr` with the merchant wallet, then `POST /subscriptions/:id/cancel/submit` with `{ "signed_xdr": "..." }`. If you submit it yourself, send `{ "tx_hash": "..." }` instead.
+   - `200 OK`: `get_vault` returns nothing for the pair. The subscription is `cancelled`, `subscription.cancelled` is sent (with `vault_closed` and `transaction_hash`) and its credentials are revoked. None of this happens earlier.
+   - `202 Accepted`: submitted but not confirmed yet; call again with the returned `tx_hash`.
+   - `422`: the transaction failed; the subscription is back to its previous status.
+
+If the merchant rejects the signature, `POST /subscriptions/:id/cancel/abort` restores the previous status. Every call can be repeated safely: a second `cancel` returns a fresh transaction, and `submit` or `cancel` on a cancelled subscription answers `200`.
+
+```bash
+curl -X POST http://localhost:3001/subscriptions/$ID/cancel -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" -d '{"reason":"customer request"}'
+# sign transaction_xdr with the merchant wallet, then:
+curl -X POST http://localhost:3001/subscriptions/$ID/cancel/submit -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" -d '{"signed_xdr":"<signed XDR>"}'
+```
 
 ---
 
@@ -625,17 +660,18 @@ npm run reconcile             # poll every RECONCILE_INTERVAL_MS
 npm run reconcile -- --once   # single run, exits non-zero if any errors occurred (for cron)
 ```
 
-Each run performs two passes:
+Each run performs three passes:
 
-1. **Event ingestion**: reads `vault_created`, `vault_cancelled` and `funds_pulled` events for `ORBIT_CONTRACT_ID` via `getEvents`, resuming from the cursor stored in `reconciliation_state`. A `vault_cancelled` sets matching `active`/`past_due` subscriptions to `cancelled`; a `funds_pulled` sets `next_billing_date` to the pull's ledger timestamp plus the plan interval. The cursor is saved only after every event is applied.
-2. **State sweep**: calls `get_vault` (by simulation, no fees) for every `active`/`past_due` subscription older than `RECONCILE_GRACE_SECONDS`. A missing vault cancels the subscription; otherwise `next_billing_date` is realigned to `last_pull_timestamp + interval_seconds`. This catches drift whose events are already outside the RPC's retention window.
+1. **Event ingestion**: reads `vault_created`, `vault_cancelled`, `merchant_vault_cancelled` and `funds_pulled` events for `ORBIT_CONTRACT_ID` via `getEvents`, resuming from the cursor stored in `reconciliation_state`. A cancellation event sets matching `active`/`past_due`/`cancelling` subscriptions to `cancelled`; a `funds_pulled` sets `next_billing_date` to the pull's ledger timestamp plus the plan interval. Cancelled rows are never touched, and an event older than a subscription (from the vault a returning customer had before, #499) is ignored. The cursor is saved only after every event is applied.
+2. **State sweep**: calls `get_vault` (by simulation, no fees) for every `active`/`past_due`/`cancelling` subscription older than `RECONCILE_GRACE_SECONDS`. A missing vault cancels the subscription; otherwise `next_billing_date` is realigned to `last_pull_timestamp + interval_seconds` and `agreed_usdc_amount` to the vault's `amount_per_interval` (#500). This catches drift whose events are already outside the RPC's retention window.
+3. **Open vaults of cancelled subscriptions** (#501): every `cancelled` subscription, however old, whose vault is still open on-chain and not used by another open subscription of the wallet with that merchant is reported as `cancelled_subscription_vault_open`. Nothing is changed: the merchant closes the vault with `POST /subscriptions/:id/cancel`, or the customer in the portal. Set `RECONCILE_CHECK_CANCELLED_VAULTS=false` to skip this pass.
 
 Safety rules:
 
 - A failed or ambiguous lookup (RPC error, archived vault entry) is logged and never treated as a cancellation.
 - Every write takes the per-subscription billing lock, so the worker never races an in-flight `/submit-pull`; locked subscriptions are skipped and retried on the next run.
 
-Each discrepancy is logged as a JSON line with `event: "reconciliation.discrepancy"` and a `type` of `vault_missing_on_chain`, `next_billing_date_drift`, `untracked_vault` or `vault_archived`, plus the subscription id, source (`event` or `ledger_state`) and ledger/tx hash where known. Every run ends with a `reconciliation.run_completed` line carrying the metrics `events_ingested`, `subscriptions_checked`, `cancelled`, `billing_dates_updated`, `skipped_locked`, `discrepancies`, `errors` and `duration_ms`.
+Each discrepancy is logged as a JSON line with `event: "reconciliation.discrepancy"` and a `type` of `vault_missing_on_chain`, `next_billing_date_drift`, `untracked_vault`, `vault_archived`, `agreed_amount_drift` or `cancelled_subscription_vault_open`, plus the subscription id, source (`event` or `ledger_state`) and ledger/tx hash where known. Every run ends with a `reconciliation.run_completed` line carrying the metrics `events_ingested`, `subscriptions_checked`, `cancelled`, `billing_dates_updated`, `agreed_amounts_updated`, `skipped_locked`, `discrepancies`, `open_vaults_after_cancel`, `errors` and `duration_ms`.
 ### 6. GET /rates
 
 #### Purpose
@@ -977,33 +1013,59 @@ distributions are still recorded as `pending` for manual reconciliation.
 Migration: run `apps/backend/migrations/160-payout-splits.sql` on existing
 databases (also appended to `schema.sql`).
 
-## Recurring plan price indexation (#164)
+## Recurring plan price indexation (#164, #500)
 
-Scheduled plan price changes let a merchant raise a plan's price and have it
-applied to existing subscribers on a future date, with a configurable advance
-notice. Schedules carry an `effective_date`, an `advance_notice_days` window and
-the new `new_usdc_amount` (optionally `new_price_amount`).
+A merchant can schedule a new price for a plan. What a customer pays is fixed in
+their on-chain vault (`pull_funds` charges the vault's `amount_per_interval`), so
+an existing subscriber pays the new price only after signing new vault terms.
+Nobody is charged more without approving it.
 
-Routes:
+A schedule carries the `effective_date`, `advance_notice_days` (default 30), the
+`new_usdc_amount` (optionally `new_price_amount`) and `non_response_action`: what
+happens to a customer who does not answer, `keep_old_price` (default) or `cancel`.
+An effective date earlier than the notice period allows is refused
+(`400 notice_too_short`).
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/plans/:id/price-schedules` | API key | List a plan's scheduled changes. |
-| `POST` | `/plans/:id/price-schedules` | API key | Schedule a change. |
-| `DELETE` | `/price-schedules/:id` | API key | Cancel a `scheduled`/`notified` change. |
-| `POST` | `/price-schedules/process` | API key | Run the notice/apply pass once (also useful in tests). |
-| `POST` | `/price-reauthorizations/:token/authorize` | Public | Subscriber accepts the updated allowance terms. |
+| `POST` | `/plans/:id/price-schedules` | API key | Schedule a change. Inside the notice window, subscribers are notified at once. |
+| `DELETE` | `/price-schedules/:id` | API key | Withdraw a `scheduled`/`notified` change; open approval links stop working. |
+| `POST` | `/price-schedules/process` | API key | Run the pipeline once for the caller's own schedules. |
+| `GET` | `/price-reauthorizations/:token` | Public (token) | What the approval page shows: old and new price, date, deadline, whether signing is open. |
+| `POST` | `/price-reauthorizations/:token/prepare` | Public (token) | The two unsigned transactions: the token allowance for the new amount, then `update_vault_terms`. |
+| `POST` | `/price-reauthorizations/:token/authorize` | Public (token) | Records the approval once `get_vault` shows the new amount; optional `{ "tx_hash" }` (`202` while it is unconfirmed, `422` if it failed). |
 
-A background worker (also started from `index.js`, interval
-`PRICE_INDEXATION_INTERVAL_MS`, default 15 min) first notifies every active
-subscriber inside the notice window by minting a one-click re-authorization link
-(`plan_price_reauthorizations`), then applies schedules whose effective date has
-arrived by updating the plan price and emitting a `plan.price_changed` webhook.
-Notices always run before applies, so a change can never take effect without
-having been announced. Applying a schedule is idempotent and audited.
+The pipeline (worker started from `index.js`, every `PRICE_INDEXATION_INTERVAL_MS`, default 15 min):
 
-Migration: run `apps/backend/migrations/164-plan-price-indexation.sql` on
-existing databases (also appended to `schema.sql`).
+1. **Notice.** When a change enters its notice window, each open subscription gets a
+   request (`plan_price_reauthorizations`) and a link to the approval page,
+   `${FRONTEND_URL}/price-change/<token>`. The link is emailed when the
+   subscription's metadata has an address (`email` or `customer_email`; Resend,
+   SendGrid or SMTP as for receipts), and every link is in the
+   `plan.price_change_upcoming` webhook for the others.
+2. **Approval.** The customer signs on the approval page. The request becomes
+   `authorized`, and the subscription's `agreed_usdc_amount` the new price, only
+   when `get_vault` returns the new amount. Signing opens once the next payment at
+   the old price falls on or after the effective date, so approving early never
+   raises an earlier payment. A vault that also pays for another plan of the same
+   merchant (#481) is not changed (`409 shared_vault`).
+3. **Effective date.** The plan's price changes, for new subscribers
+   (`plan.price_changed`, with the ids of approved and pending subscriptions).
+4. **Deadline.** Requests still pending 7 days after the effective date expire
+   (`plan.price_change_expired`). With `keep_old_price` the customer keeps paying
+   the old price. With `cancel` the subscription moves to `cancelling` (pulls stop)
+   and the merchant closes the vault with `POST /subscriptions/:id/cancel`. A
+   customer who got less than the full notice, for example because the worker was
+   down, is never cancelled.
+
+`subscriptions.agreed_usdc_amount` is what each subscriber pays. MRR
+(`merchant_analytics_overview`, the unified billing summary, MRR proofs), settled
+amounts and refunds use it rather than the plan's current price, and the
+reconciler keeps it equal to the vault (`agreed_amount_drift`).
+
+Migrations: `164-plan-price-indexation.sql` (already in `schema.sql`) and
+`migrations/20261220000200_price_change_consent.sql`.
 
 ## Database migrations and schema guard (#157)
 

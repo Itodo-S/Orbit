@@ -11,10 +11,35 @@ const { z } = require('zod');
  */
 
 const PROOF_SECRET_ENV_KEY = 'PRIVACY_PROOF_SIGNING_SECRET';
-const DEFAULT_PROOF_SECRET = 'orbit_zk_proof_attestation_secret_key_2026';
+const MIN_SECRET_LENGTH = 32;
+let DEV_PROOF_SECRET;
+
+function getProofSigningMaterial() {
+    const explicit = process.env[PROOF_SECRET_ENV_KEY];
+    if (explicit && explicit.trim()) {
+        if (explicit.trim().length < MIN_SECRET_LENGTH) {
+            throw new Error(`${PROOF_SECRET_ENV_KEY} must be at least ${MIN_SECRET_LENGTH} characters`);
+        }
+        const v = explicit.trim();
+        return { value: v, keyId: `${PROOF_SECRET_ENV_KEY}:sha256:${crypto.createHash('sha256').update(v).digest('hex').slice(0, 12)}` };
+    }
+    const master = process.env.PRIVACY_MASTER_KEY || process.env.PII_ENCRYPTION_MASTER_KEY;
+    if (master && master.trim()) {
+        if (master.trim().length < MIN_SECRET_LENGTH) {
+            throw new Error('PRIVACY_MASTER_KEY must be at least 32 characters');
+        }
+        const v = master.trim();
+        return { value: v, keyId: `PRIVACY_MASTER_KEY:sha256:${crypto.createHash('sha256').update(v).digest('hex').slice(0, 12)}` };
+    }
+    if (process.env.NODE_ENV === 'production') {
+        throw new Error(`${PROOF_SECRET_ENV_KEY} (or PRIVACY_MASTER_KEY) is required in production`);
+    }
+    if (!DEV_PROOF_SECRET) DEV_PROOF_SECRET = crypto.randomBytes(32).toString('hex');
+    return { value: DEV_PROOF_SECRET, keyId: 'dev:proof-signing' };
+}
 
 function getProofSigningSecret() {
-    return process.env[PROOF_SECRET_ENV_KEY] || process.env.PRIVACY_MASTER_KEY || DEFAULT_PROOF_SECRET;
+    return getProofSigningMaterial().value;
 }
 
 /**
@@ -126,7 +151,7 @@ async function computeActiveSubscriberCommitment({
     if (!activeSubscribers && supabase) {
         const { data, error } = await supabase
             .from('subscriptions')
-            .select('id, merchant_id, customer_wallet_address, status, plan_id, plans(id, name, usdc_amount)')
+            .select('id, merchant_id, customer_wallet_address, status, plan_id, agreed_usdc_amount, plans(id, name, usdc_amount)')
             .eq('merchant_id', merchantId)
             .eq('status', 'active');
 
@@ -154,7 +179,7 @@ async function computeActiveSubscriberCommitment({
 
     // Calculate aggregate MRR in atomic units / cents without storing granular breakdown
     const aggregateMrr = activeSubscribers.reduce((sum, sub) => {
-        const amount = Number(sub.plans?.usdc_amount || sub.amount || 0);
+        const amount = Number(sub.agreed_usdc_amount || sub.plans?.usdc_amount || sub.amount || 0);
         return sum + amount;
     }, 0);
 
@@ -235,6 +260,7 @@ async function generateMrrAttestation({
     const meetsMinimum = minMrr ? commitment.aggregateMrr >= Number(minMrr) : true;
     const meetsMaximum = maxMrr ? commitment.aggregateMrr <= Number(maxMrr) : true;
 
+    const signing = getProofSigningMaterial();
     const attestation = {
         attestation_id: `att_${crypto.randomUUID()}`,
         merchant_id: merchantId,
@@ -247,9 +273,10 @@ async function generateMrrAttestation({
         },
         timestamp: commitment.computed_at,
         algorithm: 'sha256-hmac-merkle-commitment',
+        signing_key_id: signing.keyId,
     };
 
-    const signature = computeAttestationSignature(attestation, signingSecret);
+    const signature = computeAttestationSignature(attestation, signingSecret || signing.value);
 
     return {
         attestation,
@@ -267,6 +294,18 @@ function verifyProofAttestation({
     publishedRoot = null,
     signingSecret = getProofSigningSecret(),
 }) {
+    // Reject signatures produced with the retired hardcoded fallback secret.
+    try {
+        const retired = ['orbit_zk_proof_attestation', 'secret_key_2026'].join('_');
+        const legacySig = computeAttestationSignature(attestation, retired);
+        const sigBuf = Buffer.from(String(signature || ''), 'hex');
+        const legacyBuf = Buffer.from(legacySig, 'hex');
+        if (sigBuf.length === legacyBuf.length && crypto.timingSafeEqual(sigBuf, legacyBuf)) {
+            return { valid: false, error: 'Attestation was signed with a retired insecure key' };
+        }
+    } catch {
+        // ignore malformed signature format; handled below
+    }
     if (!attestation || !signature) {
         return { valid: false, error: 'Attestation object and signature are required' };
     }

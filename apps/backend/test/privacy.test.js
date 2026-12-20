@@ -98,6 +98,13 @@ describe('privacy', () => {
     ).toThrow();
   });
 
+  it('does not use hardcoded fallback secrets in source', async () => {
+    const fs = await import('node:fs');
+    const src = fs.readFileSync(new URL('../privacy.js', import.meta.url), 'utf8');
+    expect(src).not.toContain(['orbit_default_secure_kek', 'material_2026'].join('_'));
+    expect(src).not.toContain(['orbit_compliance_seal', 'secret_2026'].join('_'));
+  });
+
   it('destroyUserDek shreds the stored DEK so earlier ciphertext cannot be unlocked', async () => {
     const supabase = withCatchableSupabase({ user_encryption_keys: [] });
     const merchantId = 'merch-1';

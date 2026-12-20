@@ -69,6 +69,13 @@ session's `sub` claim determines the wallet for data reads/cancellation.
    the subscription's `plan_id` once the vault on-chain carries that plan's
    terms.
 10. `POST /customer-portal/logout` revokes the DB session. Expired sessions
+   It also accepts a `cancelled` subscription whose vault is still open (#501),
+   unless another open subscription with that merchant still uses the vault.
+8. `GET /customer-portal/open-vaults` lists cancelled subscriptions whose vault
+   is still open on-chain, so the merchant could still pull from it (#501).
+   The portal shows them with a "Close vault" button that goes through step 7.
+   Answers `503` when `ORBIT_CONTRACT_ID` is not configured.
+9. `POST /customer-portal/logout` revokes the DB session. Expired sessions
    are rejected even if a token's signature is valid.
 
 ## Vault terms and billing (#489)

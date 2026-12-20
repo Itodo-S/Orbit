@@ -21,18 +21,34 @@ export class PendingTransactionError extends Error {
   }
 }
 
-export const pollTransaction = async (server, hash, { onProgress, timeoutMs = 60000 } = {}) => {
+// Waits for a submitted transaction. Only a FAILED result is a failure: an RPC error
+// or running out of time means "not known yet" (PendingTransactionError), and the
+// ledger is checked once more before giving up, so a confirmed payment is never
+// reported as failed or timed out (#502).
+export const pollTransaction = async (server, hash, { onProgress, timeoutMs = 60000, wait = sleep } = {}) => {
   const startedAt = Date.now();
   let attempt = 0;
-  while (Date.now() - startedAt < timeoutMs) {
-    const result = await server.getTransaction(hash);
+  const check = async () => {
+    let result;
+    try {
+      result = await server.getTransaction(hash);
+    } catch {
+      return null; // network or RPC hiccup: the transaction may still land
+    }
     if (result.status === 'SUCCESS') return result;
     if (result.status === 'FAILED') throw new Error('Stellar rejected this transaction. Check the transaction details and try again.');
+    return null;
+  };
+  while (Date.now() - startedAt < timeoutMs) {
+    const result = await check();
+    if (result) return result;
     const elapsed = Math.min(timeoutMs, Date.now() - startedAt);
     onProgress?.({ elapsedMs: elapsed, remainingMs: Math.max(0, timeoutMs - elapsed), attempt });
-    await sleep(Math.min(attempt + 1, 3) * 1000);
+    await wait(Math.min(attempt + 1, 3) * 1000);
     attempt += 1;
   }
+  const last = await check();
+  if (last) return last;
   throw new PendingTransactionError(hash);
 };
 

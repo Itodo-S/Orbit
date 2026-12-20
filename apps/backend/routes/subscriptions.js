@@ -6,6 +6,7 @@ const { isFiatCurrency, quoteUsdcAmount } = require('../oracle');
 const { dispatchWebhookEvent } = require('../webhooks');
 const { generateRecoveryLink } = require('../dunning');
 const { issueChallenge, consumeProof } = require('../wallet-proof');
+const { findOpenSubscription, alreadySubscribedBody } = require('../subscription-eligibility');
 const {
     stellarAddressSchema,
     optionalMerchantIdSchema,
@@ -28,7 +29,10 @@ const createSubscriptionSchema = z.object({
     coupon_code: z.string().trim().min(3).max(32).regex(/^[A-Za-z0-9_-]+$/).optional(),
 });
 
-const subscriptionChallengeSchema = createSubscriptionSchema.pick({ plan_id: true, customer_wallet_address: true });
+const subscriptionChallengeSchema = createSubscriptionSchema.pick({ plan_id: true, customer_wallet_address: true }).extend({
+    // Dunning recovery renews the allowance of an existing past_due subscription
+    recovery: z.boolean().optional(),
+});
 
 const registerSubscriptionRoutes = (app, {
     getSupabase,
@@ -83,6 +87,20 @@ const registerSubscriptionRoutes = (app, {
         }
         const supabase = getPrimarySupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
+        // #499: the checkout asks for this challenge before any signature, so a
+        // subscription that would be refused is refused here, while the customer
+        // has signed nothing and no vault exists yet.
+        try {
+            const open = await findOpenSubscription(supabase, {
+                planId: parseResult.data.plan_id,
+                wallet: parseResult.data.customer_wallet_address,
+            });
+            const renewing = parseResult.data.recovery === true && open?.status === 'past_due';
+            if (open && !renewing) return res.status(409).json(alreadySubscribedBody(open));
+        } catch (err) {
+            console.error("Error checking for an open subscription:", err);
+            return res.status(500).json({ error: "Could not check the subscription status" });
+        }
         try {
             const challenge = await issueChallenge(supabase, {
                 wallet: parseResult.data.customer_wallet_address,
@@ -164,6 +182,11 @@ const registerSubscriptionRoutes = (app, {
                 next_billing_date: nextBillingDate,
                 metadata: metadata || {},
             };
+            // The price this customer signs in the vault; a later plan price change
+            // reaches them only once they approve it on-chain (#500)
+            if (!isFiatCurrency(planRow?.currency) && Number(planRow?.usdc_amount) > 0) {
+                insertPayload.agreed_usdc_amount = planRow.usdc_amount;
+            }
 
             // Fiat plans: quote the fiat->USDC rate now. The pull flow later
             // rejects settlements whose live rate moves more than 2% from it.
@@ -208,8 +231,11 @@ const registerSubscriptionRoutes = (app, {
             }
 
             if (isForeignKeyError(error)) return { status: 404, body: { error: "Plan not found" } };
+            // Only an open subscription conflicts (#499); cancelled rows are history
             if (isUniqueViolation(error)) {
-                return { status: 409, body: { error: "This wallet is already subscribed to this plan" } };
+                const open = await findOpenSubscription(supabase, { planId: plan_id, wallet: customer_wallet_address })
+                    .catch(() => null);
+                return { status: 409, body: alreadySubscribedBody(open) };
             }
             if (error) throw error;
 
@@ -290,83 +316,7 @@ const registerSubscriptionRoutes = (app, {
     // ==========================================
     // ROUTE 8: CUSTOMER MANAGEMENT ACTIONS
     // ==========================================
-    app.post('/subscriptions/:id/cancel', authenticateMerchant, async (req, res) => {
-        try {
-            const { id } = req.params;
-            const supabase = getSupabase();
-            if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-
-            const { data: sub, error } = await supabase
-                .from('subscriptions')
-                .select('*, plans(*)')
-                .eq('id', id)
-                .single();
-
-            if (isNoRowsError(error) || !sub) return res.status(404).json({ error: "Subscription not found" });
-            if (error) throw error;
-            // Never disclose whether another merchant owns this subscription.
-            if (sub.plans?.merchant_id !== req.merchant.id) {
-                return res.status(404).json({ error: "Subscription not found" });
-            }
-
-            const changesBefore = { status: sub.status };
-            const changesAfter = { status: 'cancelled', next_dunning_retry_at: null };
-
-            const { data: updated, error: updateErr } = await supabase
-                .from('subscriptions')
-                .update(changesAfter)
-                .eq('id', id)
-                .select()
-                .single();
-
-            if (updateErr) throw updateErr;
-
-            // Cancelled subscribers lose their verifiable credentials immediately (#132).
-            // Verification also re-checks subscription status, so a failure here only
-            // delays the revocation record, never access.
-            try {
-                await getCredentialService().revocations.revokeSubscription(supabase, id, 'subscription_cancelled');
-            } catch (revokeErr) {
-                console.error("Error revoking credentials for cancelled subscription:", id, revokeErr);
-            }
-
-            const merchantId = sub.plans?.merchant_id;
-            await writeAuditLog(supabase, {
-                merchantId,
-                actorAddress: getActorAddress(req, sub.customer_wallet_address),
-                action: 'subscription.cancel',
-                resourceType: 'subscription',
-                resourceId: id,
-                ipAddress: getClientIp(req),
-                changesBefore,
-                changesAfter,
-            });
-
-            if (merchantId) {
-                await dispatchWebhookEvent(supabase, {
-                    merchantId,
-                    eventType: 'subscription.cancelled',
-                    payload: {
-                        event: 'subscription.cancelled',
-                        subscription_id: id,
-                        customer_wallet_address: sub.customer_wallet_address,
-                        reason: req.body?.reason || 'merchant_requested',
-                    },
-                    fetchImpl: app.locals.fetchImpl,
-                });
-            }
-
-            if (merchantId) {
-                app.locals.paymentEventBus?.publish('vaultCancelled', {
-                    merchantId, subscriptionId: id, id, status: 'cancelled',
-                }).catch((error) => console.error('Subscription cancellation stream failed:', error));
-            }
-            res.status(200).json({ message: "Subscription cancelled successfully", subscription: updated });
-        } catch (err) {
-            console.error("Error cancelling subscription:", err);
-            res.status(500).json({ error: err.message });
-        }
-    });
+    // POST /subscriptions/:id/cancel closes the vault on-chain: see merchant-cancellation.js (#501)
 
     app.post('/subscriptions/:id/refund', authenticateMerchant, async (req, res) => {
         try {
@@ -389,7 +339,7 @@ const registerSubscriptionRoutes = (app, {
             }
 
             const merchantId = sub.plans?.merchant_id;
-            const refundAmount = amount ?? sub.plans?.usdc_amount;
+            const refundAmount = amount ?? sub.agreed_usdc_amount ?? sub.plans?.usdc_amount;
 
             await writeAuditLog(supabase, {
                 merchantId,
@@ -477,7 +427,7 @@ const registerSubscriptionRoutes = (app, {
                             type: 'settled_pull',
                             title: 'Recurring USDC Pull Settled',
                             description: 'Contract executed pull_funds with 1.2s Soroban consensus finality',
-                            amount: sub.plans?.usdc_amount,
+                            amount: sub.agreed_usdc_amount ?? sub.plans?.usdc_amount,
                             timestamp: log.created_at,
                             status: 'success',
                             txHash: log.changes_after?.txHash,

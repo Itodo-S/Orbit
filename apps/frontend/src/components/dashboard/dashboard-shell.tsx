@@ -65,7 +65,7 @@ import { WalletPopover } from "@/components/layout/wallet-popover";
 import { NotificationToasts } from "./notification-toasts";
 import { DOCS_URL } from "@/lib/links";
 import { isDemoModeSession } from "@/lib/demo-mode";
-import { fetchPlans } from "@/lib/api";
+import { ORBIT_API_URL, fetchPlans } from "@/lib/api";
 
 export function DashboardShell() {
   const t = useTranslations("Dashboard");
@@ -311,7 +311,7 @@ export function DashboardShell() {
     setFaucetBusy(true);
     setFaucetStatus("Funding XLM and USDC...");
     try {
-      const response = await fetch("/api/dev/fund", {
+      const response = await fetch(new URL("/api/dev/fund", ORBIT_API_URL).toString(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ public_key: user.walletAddress }),
