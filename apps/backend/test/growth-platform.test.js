@@ -13,6 +13,16 @@ describe('exact usage aggregation',()=>{
 describe('history-correct cohorts',()=>{
  it('uses lifecycle timestamps rather than current-only status',()=>{const rows=calculateCohorts([{plan_id:'pro',customer_wallet_address:'GA',created_at:'2026-01-05T00:00:00Z',history:[{status:'active',changed_at:'2026-01-05T00:00:00Z'},{status:'cancelled',changed_at:'2026-03-10T00:00:00Z'}]},{plan_id:'pro',customer_wallet_address:'GB',created_at:'2026-01-20T00:00:00Z',history:[{status:'active',changed_at:'2026-01-20T00:00:00Z'}]}],{months:3});expect(rows[0].cells.map(c=>c.retention)).toEqual([100,100,50]);expect(rows[0].cells[2].churned_wallets).toEqual(['GA']);});
  it('filters acquisition cohorts by plan',()=>{const data=[{plan_id:'a',customer_wallet_address:'A',created_at:'2026-01-01',history:[]},{plan_id:'b',customer_wallet_address:'B',created_at:'2026-01-01',history:[]}];expect(calculateCohorts(data,{planId:'b',months:1})[0].acquired).toBe(1);});
+ it('counts a customer who cancelled and came back once, in the cohort of their first subscription (#499)',()=>{
+  const rows=calculateCohorts([
+   {id:'old',plan_id:'pro',customer_wallet_address:'GA',created_at:'2026-01-05T00:00:00Z',history:[{status:'active',changed_at:'2026-01-05T00:00:00Z'},{status:'cancelled',changed_at:'2026-02-10T00:00:00Z'}]},
+   {id:'new',plan_id:'pro',customer_wallet_address:'GA',created_at:'2026-03-15T00:00:00Z',history:[]},
+  ],{months:4});
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({cohort:'2026-01',acquired:1});
+  // Jan: active, Feb: churned, Mar and Apr: back on the plan
+  expect(rows[0].cells.map(c=>c.retained)).toEqual([1,0,1,1]);
+ });
 });
 
 describe('notification templates',()=>{

@@ -123,6 +123,19 @@ describe('Unified Status State Machine & Mapping', () => {
         expect(matchByExt?.subscriber.id).toBe(subId1);
         expect(matchByExt?.matchedBy).toBe('external_id');
     });
+
+    it('matches the open subscription of a customer who cancelled and came back (#499)', async () => {
+        const returning = createFakeSupabase({
+            subscriptions: [
+                { id: 'old', plan_id: 'plan_1', customer_wallet_address: 'GA', status: 'cancelled',
+                    metadata: { email: 'carol@example.com' }, created_at: '2026-01-01T00:00:00Z' },
+                { id: 'new', plan_id: 'plan_1', customer_wallet_address: 'GA', status: 'active',
+                    metadata: { email: 'carol@example.com' }, created_at: '2026-03-01T00:00:00Z' },
+            ],
+        });
+        const match = await findMatchingSubscriber(returning, { email: 'carol@example.com' });
+        expect(match?.subscriber.id).toBe('new');
+    });
 });
 
 describe('POST /api/integrations/stripe', () => {

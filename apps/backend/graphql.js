@@ -394,7 +394,7 @@ function registerGraphql(app, getSupabase, authenticateMerchant) {
             console.error('Wallet authentication failed:', error);
             res.status(500).json({ error: 'Wallet authentication failed' });
         }
-    };
+    });
     app.get('/auth/wallet/session', authenticateMerchant, (req, res) => {
         if (req.apiKey?.authType !== 'wallet_session') return res.status(401).json({ error: 'Wallet session required' });
         res.json({ user: req.merchant });

@@ -223,9 +223,12 @@ export function mapApiSubscriberToRecord(
   const isValidNextBilling = !isNaN(nextBilling.getTime());
   const isDue = isValidNextBilling && nextBilling.getTime() <= now.getTime();
 
-  let status: "active" | "pending_pull" | "past_due" | "cancelled" = "active";
+  let status: "active" | "pending_pull" | "past_due" | "cancelled" | "paused" = "active";
   if (item.status === "cancelled") {
     status = "cancelled";
+  } else if (item.status === "cancelling") {
+    // #501: pulls are stopped while the merchant_cancel_vault transaction is pending
+    status = "paused";
   } else if (item.status === "past_due") {
     status = "past_due";
   } else if (isDue || item.status === "pending_pull") {
@@ -235,6 +238,8 @@ export function mapApiSubscriberToRecord(
   let nextPullDate = "Active";
   if (item.status === "cancelled") {
     nextPullDate = "Cancelled";
+  } else if (item.status === "cancelling") {
+    nextPullDate = "Closing vault";
   } else if (item.status === "past_due") {
     if (item.next_dunning_retry_at) {
       const retryDate = new Date(item.next_dunning_retry_at);
@@ -330,12 +335,15 @@ export async function fetchSubscriptionTimeline(
 }
 
 /**
- * Cancels a subscription and revokes on-chain pull rights.
+ * Requests a cancellation (#501). Returns 200 with the cancelled subscription when no
+ * vault needs closing; otherwise 202 with an unsigned merchant_cancel_vault transaction
+ * to sign and send to /cancel/submit. The dashboard uses cancelSubscriptionOnChain
+ * from ./merchant-cancellation, which performs every step.
  */
 export async function cancelSubscription(
   subscriptionId: string,
   reason?: string
-): Promise<{ message: string; subscription: ApiSubscriptionItem }> {
+): Promise<{ message: string; subscription?: ApiSubscriptionItem; status?: string; transaction_xdr?: string }> {
   const url = new URL(`/subscriptions/${subscriptionId}/cancel`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
