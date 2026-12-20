@@ -34,8 +34,17 @@ const fakeSupabase = () => {
       eq: (key, value) => { predicates.push((row) => row[key] === value); return query; },
       is: (key, value) => { predicates.push((row) => (row[key] ?? null) === value); return query; },
       gt: (key, value) => { predicates.push((row) => row[key] > value); return query; },
+      neq: (key, value) => { predicates.push((row) => row[key] !== value); return query; },
       insert: (value) => {
-        inserted = [value].flat().map((row) => ({ id: `row-${rows[table]?.length}`, ...row }));
+        const candidates = [value].flat();
+        // Mirrors subscriptions_open_plan_wallet_idx (#499): one open row per plan and wallet
+        const taken = table === 'subscriptions' && candidates.some((c) => rows.subscriptions.some((row) =>
+          row.status !== 'cancelled' && row.plan_id === c.plan_id && row.customer_wallet_address === c.customer_wallet_address));
+        if (taken) {
+          const failed = { data: null, error: { code: '23505', message: 'duplicate key value' } };
+          return { select: () => ({ single: async () => failed }), then: (resolve) => resolve(failed) };
+        }
+        inserted = candidates.map((row) => ({ id: `row-${rows[table]?.length}`, status: 'active', ...row }));
         (rows[table] ??= []).push(...inserted);
         return query;
       },
@@ -144,5 +153,82 @@ describe('POST /subscriptions wallet proof and rate limits (#411)', () => {
     expect((await validate()).status).toBe(429);
     expect(supabase.rpc).toHaveBeenCalledTimes(1);
     expect((await subscribe(signChallenge(alice, await challengeFor(alice)))).status).toBe(201);
+  });
+});
+
+describe('subscribing again to the same plan (#499)', () => {
+  let supabase;
+  const seed = (status, wallet = alice) => supabase.rows.subscriptions.push({
+    id: `seed-${status}-${supabase.rows.subscriptions.length}`, plan_id: planId,
+    customer_wallet_address: wallet.publicKey(), status, created_at: '2026-01-01T00:00:00.000Z',
+  });
+  const askChallenge = (body = {}) => request(app).post('/subscriptions/challenge')
+    .send({ plan_id: planId, customer_wallet_address: alice.publicKey(), ...body });
+
+  beforeEach(() => {
+    supabase = app.locals.supabase = fakeSupabase();
+    app.locals.rateLimiters.ip.reset();
+  });
+  afterEach(() => { delete app.locals.supabase; });
+
+  it('lets a customer who cancelled subscribe again and keeps the cancelled row', async () => {
+    seed('cancelled');
+    const res = await subscribe(signChallenge(alice, await challengeFor(alice)));
+    expect(res.status).toBe(201);
+    expect(supabase.rows.subscriptions.map((row) => row.status)).toEqual(['cancelled', 'active']);
+  });
+
+  it.each(['active', 'past_due', 'pending_promo', 'cancelling'])(
+    'refuses the challenge, before anything is signed, while a %s subscription exists', async (status) => {
+      seed(status);
+      const res = await askChallenge();
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({
+        code: 'already_subscribed',
+        subscription_id: supabase.rows.subscriptions[0].id,
+        subscription_status: status,
+        portal_url: expect.stringMatching(/\/portal$/),
+      });
+      expect(res.body.error).toMatch(/customer portal/);
+      // No challenge was issued, so there is nothing for the wallet to sign
+      expect(supabase.rows.customer_portal_challenges).toHaveLength(0);
+    });
+
+  it('does not refuse another wallet or another plan', async () => {
+    seed('active', mallory);
+    expect((await askChallenge()).status).toBe(201);
+    seed('active');
+    expect((await askChallenge({ plan_id: otherPlanId })).status).toBe(201);
+  });
+
+  it('still issues a challenge for dunning recovery of a past_due subscription', async () => {
+    seed('past_due');
+    expect((await askChallenge({ recovery: true })).status).toBe(201);
+    // recovery is not a way around the check for a healthy subscription
+    supabase.rows.subscriptions[0].status = 'active';
+    expect((await askChallenge({ recovery: true })).status).toBe(409);
+  });
+
+  it('subscribes again with a coupon after cancelling', async () => {
+    seed('cancelled');
+    supabase.rpc = vi.fn(async () => ({ data: { id: 'promo-sub', status: 'pending_promo' }, error: null }));
+    const res = await subscribe(signChallenge(alice, await challengeFor(alice)), { coupon_code: 'SAVE10' });
+    expect(res.status).toBe(201);
+    expect(supabase.rpc).toHaveBeenCalledWith('redeem_coupon_subscription', expect.objectContaining({ p_code: 'SAVE10' }));
+  });
+
+  it('answers a coupon redemption that hits an open subscription with the portal link', async () => {
+    supabase.rpc = vi.fn(async () => ({ data: null, error: { code: '23505', message: 'duplicate key value' } }));
+    const res = await subscribe(signChallenge(alice, await challengeFor(alice)), { coupon_code: 'SAVE10' });
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'already_subscribed', portal_url: expect.any(String) });
+  });
+
+  it('answers a lost race with the portal link instead of a second subscription', async () => {
+    const [first, second] = [signChallenge(alice, await challengeFor(alice)), signChallenge(alice, await challengeFor(alice))];
+    const results = await Promise.all([subscribe(first), subscribe(second)]);
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
+    expect(results.find((r) => r.status === 409).body).toMatchObject({ code: 'already_subscribed', portal_url: expect.any(String) });
+    expect(supabase.rows.subscriptions.filter((row) => row.status !== 'cancelled')).toHaveLength(1);
   });
 });

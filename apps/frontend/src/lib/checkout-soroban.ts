@@ -19,12 +19,20 @@ async function submit(server: rpc.Server, transaction: ReturnType<TransactionBui
   throw new Error("Transaction confirmation timed out.");
 }
 
-/** Signs the backend's challenge, proving control of the wallet to POST /subscriptions (#411). */
-export async function proveWallet(apiUrl: string, planId: string, address: string) {
+/** A refusal from the subscription API; `portalUrl` is set when the wallet is already subscribed (#499). */
+export class SubscriptionRefusedError extends Error {
+  constructor(message: string, readonly code?: string, readonly portalUrl?: string) { super(message); this.name = "SubscriptionRefusedError"; }
+}
+
+/**
+ * Signs the backend's challenge, proving control of the wallet to POST /subscriptions (#411).
+ * The challenge is refused, before anything is signed, when the subscription would be refused (#499).
+ */
+export async function proveWallet(apiUrl: string, planId: string, address: string, { recovery = false } = {}) {
   const response = await fetch(`${apiUrl}/subscriptions/challenge`, { method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ plan_id: planId, customer_wallet_address: address }) });
+    body: JSON.stringify({ plan_id: planId, customer_wallet_address: address, ...(recovery ? { recovery: true } : {}) }) });
   const challenge = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(challenge.error || "Could not start wallet verification.");
+  if (!response.ok) throw new SubscriptionRefusedError(challenge.error || "Could not start wallet verification.", challenge.code, challenge.portal_url);
   // Sequence 0 can never be submitted; refuse to sign anything that could be
   const transaction = TransactionBuilder.fromXDR(challenge.transaction, CHECKOUT_NETWORK);
   if (!("sequence" in transaction) || transaction.sequence !== "0") throw new Error("The wallet verification request is not safe to sign.");

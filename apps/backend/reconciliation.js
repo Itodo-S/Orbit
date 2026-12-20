@@ -14,7 +14,9 @@ const {
 } = require('@stellar/stellar-sdk');
 const { withBillingLock } = require('./idempotency');
 
-const TRACKED_EVENTS = ['vault_created', 'vault_cancelled', 'funds_pulled'];
+// merchant_vault_cancelled is emitted by merchant_cancel_vault (#501)
+const TRACKED_EVENTS = ['vault_created', 'vault_cancelled', 'merchant_vault_cancelled', 'funds_pulled'];
+const CANCELLATION_EVENTS = ['vault_cancelled', 'merchant_vault_cancelled'];
 // Statuses that imply a live vault exists on-chain
 const RECONCILED_STATUSES = ['active', 'past_due'];
 const EVENT_CURSOR_ID = 'soroban_events';
@@ -61,13 +63,15 @@ const createSupabaseStore = (supabase, { lockTtlSeconds = DEFAULTS.lockTtlSecond
         return data ?? [];
     },
 
-    // One vault (user, merchant) backs every subscription the wallet holds with that merchant
+    // One vault (user, merchant) backs every subscription the wallet holds with that merchant.
+    // Cancelled rows are history (#499): an event must never touch them.
     async findSubscriptionsByVault(user, merchant) {
         const { data, error } = await supabase
             .from('subscriptions')
             .select(SUBSCRIPTION_COLUMNS)
             .eq('customer_wallet_address', user)
-            .eq('plans.merchants.wallet_address', merchant);
+            .eq('plans.merchants.wallet_address', merchant)
+            .in('status', RECONCILED_STATUSES);
         if (error) throw error;
         return data ?? [];
     },
@@ -126,6 +130,8 @@ const parseVaultEvent = (event) => {
         user: scValToNative(event.topic[1]),
         merchant: scValToNative(event.topic[2]),
         ledger: event.ledger,
+        // Close time of the event's ledger; compared with a subscription's created_at
+        closedAt: event.ledgerClosedAt ? Date.parse(event.ledgerClosedAt) : null,
         txHash: event.txHash,
     };
     if (name === 'funds_pulled') {
@@ -200,6 +206,15 @@ const createReconciler = ({
             logger.info('reconciliation.skipped_locked', { subscription_id: sub.id });
         }
         return !skipped;
+    };
+
+    // An event older than the subscription belongs to an earlier vault of the same
+    // wallet and merchant (#499): a returning customer's new subscription must not be
+    // cancelled, or realigned, by what happened to the vault they had before.
+    const predatesSubscription = (sub, closedAt) => {
+        if (!Number.isFinite(closedAt)) return true; // unknown age: leave it to the ledger-state sweep
+        const createdAt = Date.parse(sub.created_at);
+        return Number.isFinite(createdAt) && createdAt > closedAt;
     };
 
     const cancelSubscription = async (metrics, sub, source, extra = {}) => {
@@ -280,11 +295,11 @@ const createReconciler = ({
             const key = vaultKey(event.user, event.merchant);
             const state = vaults.get(key) ?? { user: event.user, merchant: event.merchant };
             if (event.name === 'vault_created') {
-                Object.assign(state, { lifecycle: 'created', lastPull: null, ledger: event.ledger, txHash: event.txHash });
-            } else if (event.name === 'vault_cancelled') {
-                Object.assign(state, { lifecycle: 'cancelled', lastPull: null, ledger: event.ledger, txHash: event.txHash });
+                Object.assign(state, { lifecycle: 'created', lastPull: null, ledger: event.ledger, closedAt: event.closedAt, txHash: event.txHash });
+            } else if (CANCELLATION_EVENTS.includes(event.name)) {
+                Object.assign(state, { lifecycle: 'cancelled', lastPull: null, ledger: event.ledger, closedAt: event.closedAt, txHash: event.txHash });
             } else {
-                state.lastPull = { pulledAt: event.pulledAt, ledger: event.ledger, txHash: event.txHash };
+                state.lastPull = { pulledAt: event.pulledAt, ledger: event.ledger, closedAt: event.closedAt, txHash: event.txHash };
             }
             vaults.set(key, state);
         }
@@ -305,8 +320,10 @@ const createReconciler = ({
 
             for (const sub of subs) {
                 if (state.lifecycle === 'cancelled') {
+                    if (predatesSubscription(sub, state.closedAt)) continue;
                     await cancelSubscription(metrics, sub, 'event', { ledger: state.ledger, tx_hash: state.txHash });
                 } else if (state.lastPull) {
+                    if (predatesSubscription(sub, state.lastPull.closedAt)) continue;
                     await alignBillingDate(metrics, sub, state.lastPull.pulledAt, Number(sub.plans.interval_seconds), 'event', {
                         ledger: state.lastPull.ledger,
                         tx_hash: state.lastPull.txHash,

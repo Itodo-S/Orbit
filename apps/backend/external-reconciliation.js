@@ -109,6 +109,10 @@ async function findMatchingSubscriber(supabase, { externalId, email, stripeCusto
 
     if (error) throw error;
     if (!allSubs || allSubs.length === 0) return null;
+    // A returning customer has a cancelled row and a newer open one (#499): match
+    // the open subscription first, then the newest.
+    allSubs.sort((a, b) => ((a.status === 'cancelled') - (b.status === 'cancelled'))
+        || (Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0)));
 
     const normalizedEmail = email ? String(email).trim().toLowerCase() : null;
 

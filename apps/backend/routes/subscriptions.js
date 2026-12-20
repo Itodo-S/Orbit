@@ -6,6 +6,7 @@ const { isFiatCurrency, quoteUsdcAmount } = require('../oracle');
 const { dispatchWebhookEvent } = require('../webhooks');
 const { generateRecoveryLink } = require('../dunning');
 const { issueChallenge, consumeProof } = require('../wallet-proof');
+const { findOpenSubscription, alreadySubscribedBody } = require('../subscription-eligibility');
 const {
     stellarAddressSchema,
     optionalMerchantIdSchema,
@@ -28,7 +29,10 @@ const createSubscriptionSchema = z.object({
     coupon_code: z.string().trim().min(3).max(32).regex(/^[A-Za-z0-9_-]+$/).optional(),
 });
 
-const subscriptionChallengeSchema = createSubscriptionSchema.pick({ plan_id: true, customer_wallet_address: true });
+const subscriptionChallengeSchema = createSubscriptionSchema.pick({ plan_id: true, customer_wallet_address: true }).extend({
+    // Dunning recovery renews the allowance of an existing past_due subscription
+    recovery: z.boolean().optional(),
+});
 
 const registerSubscriptionRoutes = (app, {
     getSupabase,
@@ -83,6 +87,20 @@ const registerSubscriptionRoutes = (app, {
         }
         const supabase = getPrimarySupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
+        // #499: the checkout asks for this challenge before any signature, so a
+        // subscription that would be refused is refused here, while the customer
+        // has signed nothing and no vault exists yet.
+        try {
+            const open = await findOpenSubscription(supabase, {
+                planId: parseResult.data.plan_id,
+                wallet: parseResult.data.customer_wallet_address,
+            });
+            const renewing = parseResult.data.recovery === true && open?.status === 'past_due';
+            if (open && !renewing) return res.status(409).json(alreadySubscribedBody(open));
+        } catch (err) {
+            console.error("Error checking for an open subscription:", err);
+            return res.status(500).json({ error: "Could not check the subscription status" });
+        }
         try {
             const challenge = await issueChallenge(supabase, {
                 wallet: parseResult.data.customer_wallet_address,
@@ -208,8 +226,11 @@ const registerSubscriptionRoutes = (app, {
             }
 
             if (isForeignKeyError(error)) return { status: 404, body: { error: "Plan not found" } };
+            // Only an open subscription conflicts (#499); cancelled rows are history
             if (isUniqueViolation(error)) {
-                return { status: 409, body: { error: "This wallet is already subscribed to this plan" } };
+                const open = await findOpenSubscription(supabase, { planId: plan_id, wallet: customer_wallet_address })
+                    .catch(() => null);
+                return { status: 409, body: alreadySubscribedBody(open) };
             }
             if (error) throw error;
 

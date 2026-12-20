@@ -108,7 +108,7 @@ import {
   prioritizeWalletChoices,
 } from "./walletDetection";
 import { parseReferralCode } from "./referral"; // #351
-import { proveWallet } from "./walletProof"; // #411
+import { proveWallet, requestWalletChallenge, signWalletChallenge } from "./walletProof"; // #411, #499
 import { initWalletAccountWatcher, promptWalletAccountSwitch } from "./accountSwitcher"; // #352
 import { DEFAULT_SANDBOX_SETTINGS, SANDBOX_PUBLIC_KEY, dispatchSandboxSubscription } from "./sandbox.js"; // #355
 import { SandboxToolbar } from "./SandboxToolbar.jsx"; // #355
@@ -315,6 +315,8 @@ customClasses = {},
   });
   const [loading, setLoading] = useState(!planData);
   const [error, setError] = useState("");
+  // #499: customer portal link shown with an "already subscribed" refusal
+  const [portalUrl, setPortalUrl] = useState("");
   const [address, setAddress] = useState("");
   const [showWallets, setShowWallets] = useState(false);
 
@@ -1528,6 +1530,7 @@ customClasses = {},
       }, HW_SIGN_TIMEOUT_MS);
     }
     setError("");
+    setPortalUrl("");
     try {
       if (isDemo) {
         setReceipt({ demo: true });
@@ -1536,6 +1539,14 @@ customClasses = {},
 
       const planToUse = activePlan || plan;
       const activeWallet = passkeyAdapter || StellarWalletsKit;
+      // #499: ask for the wallet challenge before anything else. The backend refuses
+      // it when the subscription would be refused, so the customer signs nothing:
+      // no smart-wallet deployment, no proof, no allowance and no vault.
+      const firstChallenge = await requestWalletChallenge({
+        apiUrl,
+        address,
+        planId: plan.id || planId,
+      });
       const preflight = await preflightPlan({
         wallet: activeWallet,
         address,
@@ -1579,7 +1590,12 @@ customClasses = {},
           planId: plan.id || planId,
           networkPassphrase,
         });
-      const walletProof = await requestProof();
+      const walletProof = await signWalletChallenge({
+        wallet: activeWallet,
+        address,
+        challenge: firstChallenge,
+        networkPassphrase,
+      });
       setConfirming(true);
       setConfirmingSeconds(60);
 
@@ -1715,10 +1731,13 @@ customClasses = {},
       // The proof can expire during a slow on-chain handshake; the vault already exists, so sign again
       if (response.status === 401) response = await recordSubscription(await requestProof());
 
-      if (!response.ok)
-        throw new Error(
-          (await response.json()).error || "Could not record the subscription.",
-        );
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}));
+        const recordError = new Error(failure.error || "Could not record the subscription.");
+        recordError.code = failure.code;
+        recordError.portalUrl = failure.portal_url;
+        throw recordError;
+      }
       const payload = await response.json();
       const subscription = payload.subscription || payload;
       if (incomingChannelId && !isDemo) {
@@ -1758,9 +1777,15 @@ customClasses = {},
         const message =
           reason?.message ||
           "Authorization failed. No subscription was recorded.";
+        const alreadySubscribed = reason?.code === "already_subscribed";
         setError(message);
-        dispatch("orbit:error", { message });
-        onError?.({ code: "SUBSCRIBE_FAILED", message });
+        setPortalUrl(alreadySubscribed && reason.portalUrl ? reason.portalUrl : "");
+        dispatch("orbit:error", { message, ...(alreadySubscribed ? { code: "ALREADY_SUBSCRIBED", portalUrl: reason.portalUrl } : {}) });
+        onError?.({
+          code: alreadySubscribed ? "ALREADY_SUBSCRIBED" : "SUBSCRIBE_FAILED",
+          message,
+          ...(alreadySubscribed ? { portalUrl: reason.portalUrl } : {}),
+        });
       }
     } finally {
       setConfirming(false);
@@ -2971,6 +2996,14 @@ customClasses = {},
       {error && (
         <p role="alert" style={styles.error}>
           {error}
+          {portalUrl && (
+            <>
+              {" "}
+              <a href={portalUrl} target="_blank" rel="noopener noreferrer">
+                Open the customer portal
+              </a>
+            </>
+          )}
         </p>
       )}
 
