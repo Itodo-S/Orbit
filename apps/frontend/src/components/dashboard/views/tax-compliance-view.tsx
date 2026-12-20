@@ -173,69 +173,108 @@ export function TaxComplianceView() {
     return () => controller.abort();
   }, [merchantId, user?.id]);
 
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [savingProfile, setSavingProfile] = useState(false);
+
   // Save tax profile
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (user?.id) {
-      try {
-        const saved = await saveTaxProfileApi(profile);
-        setProfile(saved);
-      } catch {
-        return;
+    setSaveError(null);
+    setSavingProfile(true);
+    const payload: MerchantTaxProfile = {
+      businessLegalName: profile.businessLegalName,
+      registeredEntityAddress: profile.registeredEntityAddress,
+      city: profile.city || "",
+      stateProvince: profile.stateProvince || "",
+      postalCode: profile.postalCode || "",
+      country: profile.country,
+    };
+    const taxId = (profile.taxId || "").trim();
+    const vat = (profile.vatNumber || "").trim();
+    if (taxId) payload.taxId = taxId;
+    if (vat) payload.vatNumber = vat;
+
+    try {
+      if (user?.id) {
+        const saved = await saveTaxProfileApi(payload);
+        setProfile((prev) => ({ ...prev, ...saved, taxId: "", vatNumber: "" }));
+      } else {
+        const local = { ...profile, ...payload } as MerchantTaxProfile;
+        saveTaxProfile(merchantId, local);
+        setProfile((prev) => ({ ...prev, ...local, taxId: "", vatNumber: "" }));
       }
-    } else {
-      saveTaxProfile(merchantId, profile);
+      setIsSavedNotice(true);
+      setTimeout(() => setIsSavedNotice(false), 2500);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "Failed to save tax profile");
+    } finally {
+      setSavingProfile(false);
     }
-    setIsSavedNotice(true);
-    setTimeout(() => setIsSavedNotice(false), 2500);
   };
 
   // Toggle or update tax form for a contractor
-  const handleUpdateForm = (
+  const handleUpdateForm = async (
     walletAddress: string,
     formType: "W-9" | "W-8BEN" | "pending"
   ) => {
-    setContractors((prev) => {
-      const updated = prev.map((c) => {
-        if (c.walletAddress.toLowerCase() === walletAddress.toLowerCase()) {
-          const newRec: ContractorTaxRecord = {
-            ...c,
-            taxForm: formType,
-            submittedAt: formType !== "pending" ? new Date().toISOString() : null,
-          };
-          if (user?.id) {
-            void saveContractorTaxRecordApi(newRec).catch(() => {});
-          } else {
-            saveContractorTaxRecord(merchantId, newRec);
-          }
-          return newRec;
-        }
-        return c;
-      });
-      return updated;
-    });
+    const prev = contractors;
+    const next = prev.map((c) =>
+      c.walletAddress.toLowerCase() === walletAddress.toLowerCase()
+        ? { ...c, taxForm: formType, submittedAt: formType !== "pending" ? new Date().toISOString() : null }
+        : c
+    );
+    setContractors(next);
+    const record = next.find((c) => c.walletAddress.toLowerCase() === walletAddress.toLowerCase());
+    if (!record) return;
+    try {
+      if (user?.id) {
+        const saved = await saveContractorTaxRecordApi({
+          walletAddress: record.walletAddress,
+          legalName: record.legalName,
+          country: record.country,
+          taxForm: record.taxForm,
+          withholdingExempt: record.withholdingExempt,
+          submittedAt: record.submittedAt,
+        });
+        setContractors((curr) => curr.map((c) => c.walletAddress.toLowerCase() === walletAddress.toLowerCase() ? { ...c, ...saved, taxId: "" } : c));
+      } else {
+        saveContractorTaxRecord(merchantId, record);
+      }
+    } catch (err) {
+      setContractors(prev);
+      setSaveError(err instanceof Error ? err.message : "Failed to save contractor record");
+    }
   };
 
   // Toggle withholding exempt
-  const handleToggleExempt = (walletAddress: string) => {
-    setContractors((prev) => {
-      const updated = prev.map((c) => {
-        if (c.walletAddress.toLowerCase() === walletAddress.toLowerCase()) {
-          const newRec: ContractorTaxRecord = {
-            ...c,
-            withholdingExempt: !c.withholdingExempt,
-          };
-          if (user?.id) {
-            void saveContractorTaxRecordApi(newRec).catch(() => {});
-          } else {
-            saveContractorTaxRecord(merchantId, newRec);
-          }
-          return newRec;
-        }
-        return c;
-      });
-      return updated;
-    });
+  const handleToggleExempt = async (walletAddress: string) => {
+    const prev = contractors;
+    const next = prev.map((c) =>
+      c.walletAddress.toLowerCase() === walletAddress.toLowerCase()
+        ? { ...c, withholdingExempt: !c.withholdingExempt }
+        : c
+    );
+    setContractors(next);
+    const record = next.find((c) => c.walletAddress.toLowerCase() === walletAddress.toLowerCase());
+    if (!record) return;
+    try {
+      if (user?.id) {
+        const saved = await saveContractorTaxRecordApi({
+          walletAddress: record.walletAddress,
+          legalName: record.legalName,
+          country: record.country,
+          taxForm: record.taxForm,
+          withholdingExempt: record.withholdingExempt,
+          submittedAt: record.submittedAt,
+        });
+        setContractors((curr) => curr.map((c) => c.walletAddress.toLowerCase() === walletAddress.toLowerCase() ? { ...c, ...saved, taxId: "" } : c));
+      } else {
+        saveContractorTaxRecord(merchantId, record);
+      }
+    } catch (err) {
+      setContractors(prev);
+      setSaveError(err instanceof Error ? err.message : "Failed to save contractor record");
+    }
   };
 
   // Copy helper
@@ -757,16 +796,19 @@ export function TaxComplianceView() {
 
             <div>
               <label className="text-xs font-bold text-neutral-700 block mb-1">
-                Tax Identification Number (EIN / TIN) *
+                Tax Identification Number (EIN / TIN) {profile.hasTaxId ? "" : "*"}
               </label>
               <input
                 type="text"
-                required
-                value={profile.taxId}
+                required={!profile.hasTaxId}
+                value={profile.taxId || ""}
                 onChange={(e) => setProfile((p) => ({ ...p, taxId: e.target.value }))}
-                placeholder="e.g. 12-3456789"
+                placeholder={profile.hasTaxId ? `Saved (ends ${profile.taxIdLast4 || "****"}) — enter to replace` : "e.g. 12-3456789"}
                 className="w-full text-xs font-mono px-3 py-2 rounded-lg border border-black/20 bg-white focus:outline-indigo-600"
               />
+              <p className="text-[10px] text-neutral-500 mt-1">
+                {profile.hasTaxId ? "Stored securely. Leave blank to keep the saved value." : "Stored encrypted at rest; only last 4 shown after save."}
+              </p>
             </div>
 
             <div>
@@ -777,22 +819,26 @@ export function TaxComplianceView() {
                 type="text"
                 value={profile.vatNumber || ""}
                 onChange={(e) => setProfile((p) => ({ ...p, vatNumber: e.target.value }))}
-                placeholder="e.g. EU123456789"
+                placeholder={profile.hasVatNumber ? `Saved (ends ${profile.vatNumberLast4 || "****"}) — enter to replace` : "e.g. EU123456789"}
                 className="w-full text-xs font-mono px-3 py-2 rounded-lg border border-black/20 bg-white focus:outline-indigo-600"
               />
             </div>
           </div>
 
-          <div className="pt-2 border-t border-black/10 flex items-center justify-between">
-            <span className="text-[11px] text-neutral-400">
-              {profile.updatedAt ? `Last saved: ${new Date(profile.updatedAt).toLocaleString()}` : "Not saved yet"}
-            </span>
+          <div className="pt-2 border-t border-black/10 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <span className="text-[11px] text-neutral-400">
+                {profile.updatedAt ? `Last saved: ${new Date(profile.updatedAt).toLocaleString()}` : "Not saved yet"}
+              </span>
+              {saveError && <p className="text-[11px] text-red-700 mt-1">{saveError}</p>}
+            </div>
             <button
               type="submit"
-              className="button button-primary text-xs h-9 px-4 flex items-center gap-1.5"
+              disabled={savingProfile}
+              className="button button-primary text-xs h-9 px-4 flex items-center gap-1.5 disabled:opacity-60"
             >
               <Save size={13} />
-              <span>Save Tax Profile</span>
+              <span>{savingProfile ? "Saving..." : "Save Tax Profile"}</span>
             </button>
           </div>
         </form>

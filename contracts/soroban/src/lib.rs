@@ -3561,7 +3561,7 @@ impl OrbitContract {
             );
             env.events().publish(
                 (Symbol::new(&env, "escrow_held"), pull_id),
-                (user.clone(), merchant.clone(), vault.amount_per_interval),
+                (user.clone(), merchant.clone(), pull_amount),
             );
         }
 
@@ -3606,7 +3606,6 @@ impl OrbitContract {
                 );
             }
         }
-        let amount_per_interval = vault.amount_per_interval;
         let interval_seconds = vault.interval_seconds;
         save_vault(&env, &key, &vault);
         if cap_reached || expiration_reached {
@@ -3616,7 +3615,7 @@ impl OrbitContract {
         // Emit contract event
         env.events().publish(
             (Symbol::new(&env, "funds_pulled"), user, merchant),
-            (amount_per_interval, current_time),
+            (pull_amount, current_time),
         );
         // Extend TTL on each pull for both the vault entry and the contract instance
         let (threshold, extend_to) = calculate_ttl_params(interval_seconds);
