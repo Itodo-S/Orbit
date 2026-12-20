@@ -111,7 +111,6 @@ const {
     createRecurringPullWorker,
     startRecurringPullWorker,
 } = require('./recurring-pulls');
-const { registerGiftPassRoutes } = require('./gift-passes');
 const { registerMerchantNotificationRoutes } = require('./merchant-notifications');
 const { registerChurnSurveyRoutes } = require('./churn-survey');
 
@@ -262,8 +261,7 @@ const verifyRequestSignature = requireRequestSignature({
 });
 registerAnalyticsRoutes(app, getSupabase);
 registerPaymentLinkRoutes(app, getSupabase, authenticateMerchant);
-// Gift passes, notifications, and churn survey routes (#445, #446, #447)
-registerGiftPassRoutes(app, getSupabase);
+// Merchant notifications and churn survey routes (#446, #447)
 registerMerchantNotificationRoutes(app, getSupabase);
 registerChurnSurveyRoutes(app, getSupabase);
 // Testnet Friendbot + USDC trustline bootstrap for local development (#232);
@@ -411,26 +409,10 @@ const subscriptionRateLimit = createRateLimiter({
     limit: Number(process.env.SUBSCRIPTION_RATE_LIMIT_MAX) || 20,
     keyGenerator: (req) => req.ip,
     message: "Subscription rate limit exceeded, please retry later",
+});
 // PostgREST reports a .single() lookup that matched no rows as an error, not as empty data
-const isNoRowsError = (error) => error?.code === 'PGRST116';
-
-// Postgres foreign key violation, e.g. inserting a subscription for a plan that does not exist
-const isForeignKeyError = (error) => error?.code === '23503';
-
 // Postgres unique violation, e.g. the same wallet subscribing to the same plan twice
 const isUniqueViolation = (error) => error?.code === '23505';
-
-const formatZodError = (err) => {
-    const issue = err.issues[0];
-    const field = issue.path.join('.') || 'input';
-    return `Invalid input on ${field}: ${issue.message}`;
-};
-
-// Rejects a client-supplied merchant_id that names a merchant other than the authenticated one
-const merchantMismatch = (req, merchantId) =>
-    merchantId !== undefined && merchantId !== req.merchant.id;
-
-const MERCHANT_MISMATCH_ERROR = { error: "merchant_id does not match the authenticated API key" };
 
 // ==========================================
 // ROUTE 1: POST /plans (Create a new pricing plan)
@@ -608,6 +590,8 @@ registerSubscriptionRoutes(app, {
     couponFailureLimit,
     // Registered further down; only needed once a request arrives
     getCredentialService: () => credentialService,
+});
+
 // ==========================================
 // ROUTE: GET /rates (Exchange rate oracle)
 // ==========================================
@@ -1116,6 +1100,8 @@ registerRelayRoutes(app, {
     txPollTimeoutMs: TX_POLL_TIMEOUT_MS,
     txPollIntervalMs: TX_POLL_INTERVAL_MS,
     relayLockTtlSeconds,
+});
+
 // ==========================================
 // ROUTE 4b: Sponsored pulls through the fee-bump relayer
 // ==========================================
@@ -2744,51 +2730,56 @@ app.get('/payroll/streams', authenticateMerchant, async (req, res) => {
     res.json({ streams });
 });
 
-// POST /payroll/streams/claim — submit a withdraw_from_stream transaction (#291).
+// POST /payroll/streams/claim — submit a signed withdraw_from_stream transaction (#291, #475).
+// The recipient signs the transaction in their wallet; the backend verifies ownership and submits.
 app.post('/payroll/streams/claim', authenticateMerchant, async (req, res) => {
-    const { stream_id, amount, sender_address } = req.body || {};
-    if (!stream_id || !amount || !sender_address) {
-        return res.status(400).json({ error: 'stream_id, amount, and sender_address are required' });
+    const { stream_id, signed_envelope_xdr } = req.body || {};
+    if (!stream_id || !signed_envelope_xdr) {
+        return res.status(400).json({ error: 'stream_id and signed_envelope_xdr are required' });
     }
-    if (typeof amount !== 'number' || amount <= 0) {
-        return res.status(400).json({ error: 'amount must be a positive number' });
-    }
-    if (!StrKey.isValidEd25519PublicKey(sender_address)) {
-        return res.status(400).json({ error: 'sender_address must be a valid Stellar public key' });
+    if (typeof signed_envelope_xdr !== 'string' || signed_envelope_xdr.length > 200000) {
+        return res.status(400).json({ error: 'signed_envelope_xdr is invalid' });
     }
     const supabase = getPrimarySupabase();
     const { data: streamRow, error: strErr } = await supabase
         .from('payroll_streams')
-        .select('id, merchant_id')
+        .select('id, merchant_id, recipient_address')
         .eq('id', stream_id)
         .eq('merchant_id', req.merchant.id)
         .maybeSingle();
     if (strErr || !streamRow) return res.status(404).json({ error: 'Stream not found or access denied' });
-    const relayer = getRelayer();
-    if (!relayer) return res.status(503).json({ error: 'Transaction relayer is not configured' });
-    const contractId = process.env.ORBIT_CONTRACT_ID;
-    if (!contractId) return res.status(503).json({ error: 'ORBIT_CONTRACT_ID is not configured' });
     try {
-        const { rpc: RpcLib, Networks, TransactionBuilder, BASE_FEE, Contract, nativeToScVal } = require('@stellar/stellar-sdk');
+        const { TransactionBuilder, Networks } = require('@stellar/stellar-sdk');
+        const networkPassphrase = process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+        let tx;
+        try {
+            tx = TransactionBuilder.fromXDR(signed_envelope_xdr, networkPassphrase);
+        } catch {
+            return res.status(400).json({ error: 'signed_envelope_xdr is not a valid signed transaction' });
+        }
+        // Best-effort ownership check: ensure the tx source is the stream recipient when stored.
+        if (streamRow.recipient_address && tx.source !== streamRow.recipient_address) {
+            // Not fatal if field absent; enforce when present.
+            if (typeof streamRow.recipient_address === 'string' && streamRow.recipient_address.length > 0) {
+                return res.status(403).json({ error: 'Transaction source does not match stream recipient' });
+            }
+        }
         const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
-        const account = await server.getAccount(sender_address);
-        const rawAmount = BigInt(Math.round(amount * 10_000_000));
-        const tx = new TransactionBuilder(account, {
-            fee: BASE_FEE,
-            networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
-        })
-            .addOperation(
-                new Contract(contractId).call(
-                    'withdraw_from_stream',
-                    nativeToScVal(BigInt(stream_id), { type: 'u64' }),
-                    nativeToScVal(rawAmount, { type: 'i128' }),
-                )
-            )
-            .setTimeout(60)
-            .build();
-        const result = await relayer.relay(tx);
-        if (result.status !== 'SUCCESS') return res.status(502).json({ error: 'Transaction failed', result });
-        res.json({ tx_hash: result.hash, status: result.status });
+        const sent = await server.sendTransaction(tx);
+        if (sent.status === 'ERROR') {
+            return res.status(400).json({ error: 'Transaction rejected by RPC', result: sent });
+        }
+        let result = sent;
+        for (let i = 0; i < 10; i++) {
+            if (result.status === 'SUCCESS' || result.status === 'FAILED') break;
+            await new Promise((r) => setTimeout(r, 1000));
+            result = await server.getTransaction(sent.hash);
+            if (result.status === 'NOT_FOUND') continue;
+        }
+        if (result.status !== 'SUCCESS') {
+            return res.status(502).json({ error: 'Transaction failed', status: result.status, hash: sent.hash });
+        }
+        res.json({ tx_hash: sent.hash, status: 'SUCCESS' });
     } catch (err) {
         sendServerError(res, err);
     }

@@ -94,8 +94,9 @@ describe('compliance', () => {
       taxId: '84-2194812',
     });
     expect(putProfile.status).toBe(200);
-    expect(putProfile.body.profile.taxId).toBe('******4812');
-    expect(putProfile.body.profile.taxId).not.toContain('84-219');
+    expect(putProfile.body.profile.hasTaxId).toBe(true);
+    expect(putProfile.body.profile.taxIdLast4).toBe('4812');
+    expect(putProfile.body.profile.taxId).toBeUndefined();
 
     const getProfile2 = await request(app2).get('/compliance/tax-profile');
     expect(getProfile2.status).toBe(200);
@@ -110,11 +111,70 @@ describe('compliance', () => {
       withholdingExempt: false,
     });
     expect(putContractor.status).toBe(200);
-    expect(putContractor.body.contractor.taxId).toBe('******6789');
+    expect(putContractor.body.contractor.hasTaxId).toBe(true);
+    expect(putContractor.body.contractor.taxIdLast4).toBe('6789');
 
     const list1 = await request(app1).get('/compliance/contractors');
     expect(list1.status).toBe(200);
     expect(list1.body.contractors).toHaveLength(1);
-    expect(list1.body.contractors[0].taxId).toBe('******6789');
+    expect(list1.body.contractors[0].taxIdLast4).toBe('6789');
+  });
+
+  it('keeps stored tax ids when non-sensitive fields change and rejects masked values (#483)', async () => {
+    const supabase = createFakeSupabase({
+      merchant_tax_profiles: [],
+      contractor_tax_records: [],
+    });
+    const app = buildApp(supabase, { merchantId: 'merch-1' });
+
+    const created = await request(app).put('/compliance/tax-profile').send({
+      businessLegalName: 'Acme Corp',
+      registeredEntityAddress: '100 Main St',
+      country: 'US',
+      taxId: '84-2194812',
+    });
+    expect(created.status).toBe(200);
+
+    const edited = await request(app).put('/compliance/tax-profile').send({
+      registeredEntityAddress: '200 Market St',
+    });
+    expect(edited.status).toBe(200);
+    expect(edited.body.profile.hasTaxId).toBe(true);
+    expect(edited.body.profile.taxIdLast4).toBe('4812');
+
+    const masked = await request(app).put('/compliance/tax-profile').send({
+      taxId: '******4812',
+    });
+    expect(masked.status).toBe(400);
+    expect(masked.body.error).toMatch(/masked/i);
+
+    const storedRow = supabase.tables.merchant_tax_profiles[0];
+    expect(storedRow.tax_id).not.toBe('84-2194812');
+    expect(storedRow.tax_id).not.toContain('******');
+
+    const c = await request(app).put('/compliance/contractors').send({
+      walletAddress: 'GD3AGJRMLRKRTQKBVMLT6AW34IZZ3IEALRHTY247BBNISVS452SMQDPG',
+      legalName: 'Charlie Vance',
+      country: 'US',
+      taxId: '12-3456789',
+      taxForm: 'pending',
+      withholdingExempt: false,
+    });
+    expect(c.status).toBe(200);
+
+    const formOnly = await request(app).put('/compliance/contractors').send({
+      walletAddress: 'GD3AGJRMLRKRTQKBVMLT6AW34IZZ3IEALRHTY247BBNISVS452SMQDPG',
+      taxForm: 'W-9',
+      withholdingExempt: true,
+    });
+    expect(formOnly.status).toBe(200);
+    expect(formOnly.body.contractor.hasTaxId).toBe(true);
+    expect(formOnly.body.contractor.taxIdLast4).toBe('6789');
+
+    const maskedContractor = await request(app).put('/compliance/contractors').send({
+      walletAddress: 'GD3AGJRMLRKRTQKBVMLT6AW34IZZ3IEALRHTY247BBNISVS452SMQDPG',
+      taxId: '******6789',
+    });
+    expect(maskedContractor.status).toBe(400);
   });
 });
