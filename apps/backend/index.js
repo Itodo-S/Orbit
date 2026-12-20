@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
 const { createClient } = require('@supabase/supabase-js');
+const { registerWalletAuth } = require('./routes/wallet-auth');
 const { z } = require('zod');
 const { StrKey, Keypair, rpc, Networks, TransactionBuilder, Contract, Address } = require('@stellar/stellar-sdk');
 const { executeIdempotently, withBillingLock, sendResult } = require('./idempotency');
@@ -219,7 +220,9 @@ const apiKeyRateLimit = createRateLimiter({
 });
 app.locals.rateLimiters = { ip: ipRateLimit, apiKey: apiKeyRateLimit };
 app.locals.reputation = reputation;
-
+app.locals.paymentEventBus = createSubscriptionEventBus();
+registerWalletAuth(app, getSupabase, authenticateMerchant);
+app.locals.graphqlServer = registerGraphql(app, getSupabase, authenticateMerchant);
 app.use(ipRateLimit);
 // Keeps the raw bytes of Stripe webhooks, which are signed over the exact body (#131)
 // Signed merchant requests keep their raw body too (#364)
